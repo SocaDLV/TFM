@@ -91,6 +91,25 @@ int main(int argc, char *argv[]) {
   system_config.num_node = num_node;
   system_config.num_device = num_device;
 
+  // Co-simulation MoE collective protocol (default: TWO_SIDED_NCCL for full backward compatibility)
+  std::string raw_comm_protocol = "two_sided_nccl";
+  if (config["system"]["comm_protocol"]) {
+    raw_comm_protocol = config["system"]["comm_protocol"].as<std::string>();
+  } else if (config["simulation"] && config["simulation"]["comm_protocol"]) {
+    raw_comm_protocol = config["simulation"]["comm_protocol"].as<std::string>();
+  }
+  system_config.comm_protocol = parse_comm_protocol(raw_comm_protocol);
+  if (system_config.comm_protocol == CommProtocol::ONE_SIDED_DEEPEP &&
+      system_config.gpu_gen == "A100") {
+    std::cerr << "[WARNING] NVIDIA A100 (Ampere SM80) does not support One-Sided DeepEP "
+                 "symmetric memory (TMA/IBGDA). Falling back to two_sided_nccl."
+              << std::endl;
+    system_config.comm_protocol = CommProtocol::TWO_SIDED_NCCL;
+  }
+  std::cout << "[CONFIG] GPU: " << system_config.gpu_gen
+            << " | MoE Comm Protocol: " << comm_protocol_to_string(system_config.comm_protocol)
+            << std::endl;
+
 
   system_config.high_processor_type = ProcessorType::GPU;
   system_config.low_processor_type = ProcessorType::LOGIC;

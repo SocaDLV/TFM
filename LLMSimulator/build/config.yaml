@@ -1,5 +1,5 @@
 model:
-  model_name: deepseekV3
+  model_name: mixtral
 
 system:
   gpu_gen: B100
@@ -35,7 +35,7 @@ simulation:
   input_len: 1024
   output_len: 2
   precision_byte: 1
-  skewness: 0.0
+  skewness: 1.0
   iter: 2
   injection_rate: 0
   exit_out_of_memory: off
@@ -44,5 +44,5 @@ simulation:
 log:
   print_log: on
   export_gantt: off
-  output_directory: build/results/deepseekV3_4x2dev_mesh_bs32_20261120_212952/
-  gantt_directory: build/results/deepseekV3_4x2dev_mesh_bs32_20261120_212952/gantt/
+  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_bs32_skew1.0_20261201_201401/
+  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_bs32_skew1.0_20261201_201401/gantt/

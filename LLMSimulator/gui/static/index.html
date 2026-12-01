@@ -213,6 +213,15 @@
               <span class="field-hint">Torus exige vcs &ge; 2 (Dateline).</span>
             </div>
 
+            <div class="form-group full-width">
+              <label for="cfg-comm-protocol">Protocolo Colectivo MoE</label>
+              <select id="cfg-comm-protocol" class="form-control">
+                <option value="two_sided_nccl" selected>Two-Sided NCCL (AllToAllv Sincronizado)</option>
+                <option value="one_sided_deepep">One-Sided DeepEP (Memoria Simétrica Put)</option>
+              </select>
+              <span id="comm-protocol-hint" class="field-hint">Handshake bilateral NCCL AllToAllv (ready_cycle = max(Δt[src], Δt[dst])).</span>
+            </div>
+
             <div class="form-group full-width checkbox-card">
               <label class="checkbox-label">
                 <input id="cfg-debug-pids" type="checkbox" checked />
@@ -277,6 +286,7 @@
         <div class="staging-info">
           <span id="staging-badge-pill" class="staging-badge">STAGING</span>
           <strong id="staging-folder-name" class="staging-name mono">--</strong>
+          <span id="tab2-protocol-badge" class="badge badge-neutral hidden">--</span>
           <span id="staging-save-status" class="staging-saved-tag hidden">Guardada</span>
         </div>
 
@@ -596,6 +606,7 @@
                     <tr>
                       <th>Simulación / Etiqueta</th>
                       <th>Modelo</th>
+                      <th>Protocolo MoE</th>
                       <th>Topología</th>
                       <th>GPUs</th>
                       <th>Wall-Clock</th>

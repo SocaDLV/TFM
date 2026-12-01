@@ -128,6 +128,8 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
         "batch_size": 32,
         "tensor_degree": 1,
         "skewness": 0.0,
+        "gpu_gen": "B100",
+        "comm_protocol": "two_sided_nccl",
         "has_packet_csv": (folder / "packet_tracking_debug.csv").exists()
     }
 
@@ -153,6 +155,11 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
                     line = line.strip()
                     if line.startswith("model_name:"):
                         meta["model"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("gpu_gen:"):
+                        meta["gpu_gen"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("comm_protocol:"):
+                        raw_cp = line.split(":", 1)[1].strip().lower()
+                        meta["comm_protocol"] = "one_sided_deepep" if raw_cp in ("one_sided_deepep", "deepep") else "two_sided_nccl"
                     elif line.startswith("num_device:"):
                         meta["num_gpus"] = int(line.split(":", 1)[1].strip())
                     elif line.startswith("none_expert_tensor_degree:"):
@@ -356,8 +363,11 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
         vcs = summary.get("vcs", meta.get("vcs", 4))
         tp = summary.get("tensor_degree", meta.get("tensor_degree", 1))
         skew = summary.get("skewness", meta.get("skewness", 0.0))
+        gpu_gen = summary.get("gpu_gen", meta.get("gpu_gen", "B100"))
+        comm_protocol = summary.get("comm_protocol", meta.get("comm_protocol", "two_sided_nccl"))
         net_dims = str(summary.get("net_dims", meta.get("net_dims", str(gpus))))
 
+        proto_tag = "DeepEP" if comm_protocol == "one_sided_deepep" else "NCCL"
         tp_str = f", TP={tp}" if tp > 1 else ""
         skew_str = f", Skew={skew}" if skew > 0.0 else ""
         topo_label = topo.capitalize()
@@ -365,7 +375,7 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
             topo_label = f"{topo.capitalize()} ({net_dims.replace(' ', 'x')})"
         elif "x" in net_dims:
             topo_label = f"{topo.capitalize()} ({net_dims})"
-        compact_label = f"{model_name} {gpus}dev {topo_label} (BS={bs}{tp_str}{skew_str})"
+        compact_label = f"{model_name} {gpus}dev {topo_label} [{proto_tag}] (BS={bs}{tp_str}{skew_str})"
         if custom_label:
             compact_label = f"{custom_label}\n[{compact_label}]"
 
@@ -380,6 +390,8 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
             "net_dims": summary.get("net_dims", str(gpus)),
             "num_gpus": gpus,
             "vcs": vcs,
+            "gpu_gen": gpu_gen,
+            "comm_protocol": comm_protocol,
             "batch_size": bs,
             "tp": tp,
             "skewness": skew,

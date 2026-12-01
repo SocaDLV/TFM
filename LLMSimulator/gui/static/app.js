@@ -54,6 +54,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const anynetNotePill = document.getElementById("anynet-note-pill");
   const cfgRouting = document.getElementById("cfg-routing");
   const cfgVcs = document.getElementById("cfg-vcs");
+  const cfgCommProtocol = document.getElementById("cfg-comm-protocol");
+  const commProtocolHint = document.getElementById("comm-protocol-hint");
   const cfgDebugPids = document.getElementById("cfg-debug-pids");
 
   // Guardrails & Bottom Panel
@@ -76,6 +78,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const stagingBanner = document.getElementById("staging-banner");
   const stagingBadgePill = document.getElementById("staging-badge-pill");
   const stagingFolderName = document.getElementById("staging-folder-name");
+  const tab2ProtocolBadge = document.getElementById("tab2-protocol-badge");
   const stagingSaveStatus = document.getElementById("staging-save-status");
   const iterationSelector = document.getElementById("iteration-selector");
   const btnUnitCycles = document.getElementById("btn-unit-cycles");
@@ -399,6 +402,40 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
 
+    // Hardware & Model Compatibility for MoE Collective Protocol
+    const gpuGen = cfgGpu ? cfgGpu.value : "B100";
+    if (cfgCommProtocol) {
+      const deepepOpt = cfgCommProtocol.querySelector('option[value="one_sided_deepep"]');
+      if (selectedModel === "llama") {
+        cfgCommProtocol.disabled = true;
+        if (deepepOpt) deepepOpt.disabled = false;
+        if (commProtocolHint) {
+          commProtocolHint.textContent = "No aplicable en LLaMA (arquitectura densa sin MoE Scatter/Gather).";
+        }
+      } else if (gpuGen === "A100") {
+        cfgCommProtocol.disabled = false;
+        if (deepepOpt) deepepOpt.disabled = true;
+        if (cfgCommProtocol.value === "one_sided_deepep") {
+          cfgCommProtocol.value = "two_sided_nccl";
+        }
+        if (commProtocolHint) {
+          commProtocolHint.textContent = "NVIDIA A100 (Ampere, NVLink 3.0) no soporta memoria simétrica TMA/IBGDA de DeepEP; usando Two-Sided NCCL AllToAllv.";
+        }
+        warnings.push({
+          title: "Restricción Hardware NVIDIA A100 (SM80)",
+          message: "NVIDIA A100 (Ampere, NVLink 3.0) no soporta memoria simétrica TMA/IBGDA de DeepEP; usando Two-Sided NCCL AllToAllv."
+        });
+      } else {
+        cfgCommProtocol.disabled = false;
+        if (deepepOpt) deepepOpt.disabled = false;
+        if (commProtocolHint) {
+          commProtocolHint.textContent = cfgCommProtocol.value === "one_sided_deepep"
+            ? "Inyección unilateral Put hacia EPBuffer en HBM3e (ready_cycle = Δt[src])."
+            : "Handshake bilateral NCCL AllToAllv (ready_cycle = max(Δt[src], Δt[dst])).";
+        }
+      }
+    }
+
     // Render Guardrails
     renderGuardrails(blockingErrors, warnings);
 
@@ -413,11 +450,23 @@ document.addEventListener("DOMContentLoaded", () => {
     const dimsStr = dims.join(" ");
     const tpArg = tp > 1 ? ` --tp ${tp}` : "";
     const skewArg = skewVal > 0.0 ? ` --skewness ${skewVal.toFixed(1)}` : "";
+    const gpuArg = gpuGen !== "B100" ? ` --gpu_gen ${gpuGen}` : "";
+    const protoArg = cfgCommProtocol ? ` --comm_protocol ${cfgCommProtocol.value}` : "";
     const pidsArg = cfgDebugPids.checked ? "" : " --no_debug_pids";
     const dataModeArg = cfgDataMode.value !== "synthesis" ? ` --data_mode ${cfgDataMode.value}` : "";
 
-    const cmdStr = `python run_sim.py --model ${selectedModel} --net_dims ${dimsStr} --topology ${topology} --vcs ${vcs} --routing ${cfgRouting.value} --batch_size ${batchSize} --input_len ${inputLen} --output_len ${outputLen} --iter ${iter}${tpArg}${skewArg}${dataModeArg}${pidsArg}`;
+    const cmdStr = `python run_sim.py --model ${selectedModel} --net_dims ${dimsStr} --topology ${topology} --vcs ${vcs} --routing ${cfgRouting.value} --batch_size ${batchSize} --input_len ${inputLen} --output_len ${outputLen} --iter ${iter}${tpArg}${skewArg}${gpuArg}${protoArg}${dataModeArg}${pidsArg}`;
     cmdPreviewText.textContent = cmdStr;
+  }
+
+  function formatCommProtocolMeta(proto, modelName = "") {
+    if (String(modelName).toLowerCase() === "llama") {
+      return { text: "Dense (Sin MoE)", cls: "badge-neutral" };
+    }
+    if (String(proto).toLowerCase() === "one_sided_deepep") {
+      return { text: "One-Sided DeepEP", cls: "badge-calc" };
+    }
+    return { text: "Two-Sided NCCL", cls: "badge-scatter" };
   }
 
   function renderGuardrails(errors, warnings) {
@@ -462,8 +511,21 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   const formInputs = [
     cfgModel, cfgGpu, cfgDataMode, cfgBatchSize, cfgInputLen, cfgOutputLen,
-    cfgIter, cfgTp, cfgTopology, cfgNetDims, cfgRouting, cfgVcs, cfgDebugPids
-  ];
+    cfgIter, cfgTp, cfgTopology, cfgNetDims, cfgRouting, cfgVcs, cfgCommProtocol, cfgDebugPids
+  ].filter(Boolean);
+
+  // Smart default protocol suggestions on model change (user can override freely on H100/B100/B200)
+  if (cfgModel && cfgCommProtocol) {
+    cfgModel.addEventListener("change", () => {
+      const gpuGen = cfgGpu ? cfgGpu.value : "B100";
+      if (cfgModel.value === "deepseekV3" && gpuGen !== "A100") {
+        cfgCommProtocol.value = "one_sided_deepep";
+      } else if (cfgModel.value === "mixtral" || gpuGen === "A100") {
+        cfgCommProtocol.value = "two_sided_nccl";
+      }
+      updateDynamicControls();
+    });
+  }
 
   formInputs.forEach(input => {
     input.addEventListener("input", updateDynamicControls);
@@ -570,6 +632,7 @@ document.addEventListener("DOMContentLoaded", () => {
       net_dims: parseNetDims(cfgNetDims.value),
       routing: cfgRouting.value,
       vcs: parseInt(cfgVcs.value, 10),
+      comm_protocol: cfgCommProtocol ? cfgCommProtocol.value : "two_sided_nccl",
       debug_pids: cfgDebugPids.checked
     };
 
@@ -985,6 +1048,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function renderSummaryKPIs(s) {
     lastSummaryData = s;
+    if (tab2ProtocolBadge) {
+      const pMeta = formatCommProtocolMeta(s.comm_protocol, s.model);
+      const gpuLabel = s.gpu_gen ? `${s.gpu_gen} · ` : "";
+      tab2ProtocolBadge.textContent = `${gpuLabel}${pMeta.text}`;
+      tab2ProtocolBadge.className = `badge ${pMeta.cls}`;
+    }
     if (currentSimUnit === "cycles") {
       const wcVal = s.wall_clock_ns != null ? s.wall_clock_ns : (s.wall_clock_us * 1000);
       kpiWallclock.textContent = `${Math.round(wcVal).toLocaleString()} c`;
@@ -1410,6 +1479,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const skewTag = sim.skewness > 0 ? `<span class="param-pill">Skew=${sim.skewness}</span>` : "";
       const vcsTag = `<span class="param-pill">VCs=${sim.vcs}</span>`;
       const bsTag = `<span class="param-pill">BS=${sim.batch_size}</span>`;
+      const protoMeta = formatCommProtocolMeta(sim.comm_protocol, sim.model);
+      const protoPill = `<span class="badge ${protoMeta.cls}">${protoMeta.text}</span>`;
 
       html += `
         <tr class="${rowClass}" data-folder="${escapeHtml(sim.folder)}">
@@ -1438,6 +1509,7 @@ document.addEventListener("DOMContentLoaded", () => {
               ${vcsTag}
               ${tpTag}
               ${skewTag}
+              ${protoPill}
             </div>
           </td>
           <td class="td-date" style="font-family:var(--font-mono);font-size:0.75rem;color:var(--text-muted);">
@@ -1669,10 +1741,12 @@ document.addEventListener("DOMContentLoaded", () => {
     rows.forEach(r => {
       const isStaging = r.is_unsaved;
       const tag = isStaging ? `<span class="badge-staging">TEMPORAL</span> ` : "";
+      const protoMeta = formatCommProtocolMeta(r.comm_protocol, r.model);
       tableHtml += `
         <tr>
           <td><strong>${tag}${escapeHtml(r.label || r.folder)}</strong></td>
           <td><span class="badge ${r.model === 'deepseekV3' ? 'badge-scatter' : 'badge-calc'}">${escapeHtml(r.model)}</span></td>
+          <td><span class="badge ${protoMeta.cls}">${protoMeta.text}</span></td>
           <td>${escapeHtml(r.topology.toUpperCase())}</td>
           <td>${r.num_gpus}</td>
           <td style="color:var(--accent);font-weight:700;">${r.wall_clock_us.toFixed(2)} µs</td>
@@ -1721,7 +1795,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const rows = comparisonData.rows;
 
       const headers = [
-        "Configuración", "Etiqueta", "Modelo", "Topología", "Num_GPUs", "VCs", "Batch_Size", "TP", "Skewness",
+        "Configuración", "Etiqueta", "Modelo", "GPU", "Protocolo_MoE", "Topología", "Num_GPUs", "VCs", "Batch_Size", "TP", "Skewness",
         "Wall_Clock_us", "Compute_us", "Compute_pct", "Transit_us", "Transit_pct", "Stall_us", "Stall_pct",
         "Scatter_us", "Gather_us", "AllReduce_us", "Lambda_flits_cyc_node", "Avg_Flit_Lat_cycles", "Avg_Pkt_Lat_cycles", "Total_Packets"
       ];
@@ -1732,6 +1806,8 @@ document.addEventListener("DOMContentLoaded", () => {
           `"${r.folder}"`,
           `"${(r.label || r.folder).replace(/"/g, '""')}"`,
           `"${r.model}"`,
+          `"${r.gpu_gen || 'B100'}"`,
+          `"${r.comm_protocol || 'two_sided_nccl'}"`,
           `"${r.topology}"`,
           r.num_gpus,
           r.vcs,
@@ -1845,6 +1921,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const tpVal = cfgTp ? parseInt(cfgTp.value, 10) || 1 : 1;
       const vcsVal = cfgVcs ? parseInt(cfgVcs.value, 10) || 4 : 4;
       const routingVal = cfgRouting ? cfgRouting.value : "dim_order";
+      const gpuVal = cfgGpu ? cfgGpu.value : "B100";
+      const protoVal = cfgCommProtocol ? cfgCommProtocol.value : "two_sided_nccl";
 
       const netDims = rawDims.startsWith("anynet:") ? rawDims : dimsArr.join(" ");
 
@@ -1853,7 +1931,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       try {
-        const url = `/api/results/topology?preview=true&topology=${encodeURIComponent(topoVal)}&net_dims=${encodeURIComponent(netDims)}&num_gpus=${gpusVal}&model=${encodeURIComponent(modelVal)}&batch_size=${bsVal}&skewness=${skewVal}&tensor_degree=${tpVal}&vcs=${vcsVal}&routing=${encodeURIComponent(routingVal)}&op_filter=${encodeURIComponent(opFilter)}&iteration=${encodeURIComponent(iteration)}`;
+        const url = `/api/results/topology?preview=true&topology=${encodeURIComponent(topoVal)}&net_dims=${encodeURIComponent(netDims)}&num_gpus=${gpusVal}&model=${encodeURIComponent(modelVal)}&batch_size=${bsVal}&skewness=${skewVal}&tensor_degree=${tpVal}&vcs=${vcsVal}&routing=${encodeURIComponent(routingVal)}&gpu_gen=${encodeURIComponent(gpuVal)}&comm_protocol=${encodeURIComponent(protoVal)}&op_filter=${encodeURIComponent(opFilter)}&iteration=${encodeURIComponent(iteration)}`;
         const res = await fetch(url);
         if (res.ok) {
           const data = await res.json();
@@ -1900,12 +1978,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const gpus = d.num_gpus || 8;
     const totalPkts = d.total_packets || 0;
     const hasData = d.has_packet_data;
+    const protoMeta = formatCommProtocolMeta(d.comm_protocol, model);
 
     let tagsHtml = `
       <span class="tag">${topo} ${dims}</span>
       <span class="tag">${gpus} GPUs</span>
       <span class="tag">${model}</span>
       <span class="tag">VCs: ${d.vcs || 4}</span>
+      <span class="badge ${protoMeta.cls}">${protoMeta.text}</span>
     `;
 
     if (hasData) {

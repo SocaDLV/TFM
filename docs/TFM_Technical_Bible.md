@@ -109,6 +109,12 @@
    - 10.13. Despliegue en Linux (`run_gui.sh`) y Validación End-to-End del Sistema (Fase 5)
    - 10.14. Optimización de Memoria y Escalabilidad para Simulaciones Masivas (16+ GPUs / DeepSeek-V3 BS=128)
    - 10.15. Rediseño Minimalista (`LLMSimulator-ICNoC`) y Conmutador Dual Modo Claro / Oscuro
+11. [Capítulo 11: Análisis de Fidelidad Física de las Primitivas Colectivas MoE en Clústeres NVIDIA B100 (Two-Sided NCCL vs. One-Sided DeepEP)](#capítulo-11-análisis-de-fidelidad-física-de-las-primitivas-colectivas-moe-en-clústeres-nvidia-b100-two-sided-nccl-vs-one-sided-deepep)
+   - 11.1. Planteamiento de las Premisas Arquitectónicas
+   - 11.2. Premisa 1 — Naturaleza Unicast de Carga Variable en `MoEScatter` y `MoEGather`
+   - 11.3. Premisa 2 — Causalidad Emisor-Receptor y Solapamiento Cómputo-Red en Silicio B100
+   - 11.4. Implementación Dual en el Co-Simulador (C++, CLI y Workbench `LLMSimulator-ICNoC`)
+   - 11.5. Validación Experimental Comparativa (A/B Benchmark en NVIDIA B100)
 
 ---
 
@@ -3730,6 +3736,98 @@ Con el fin de dotar al Workbench de una estética técnica, densa en informació
 
 ---
 
-*Fin del Documento Maestro - TFM Technical Bible (Noviembre 2026)*
+# CAPÍTULO 11: Análisis de Fidelidad Física de las Primitivas Colectivas MoE en Clústeres NVIDIA B100 (Two-Sided NCCL vs. One-Sided DeepEP)
+
+## 11.1. Planteamiento de las Premisas Arquitectónicas
+
+Al auditar los cronogramas ciclo a ciclo y las trazas de paquetes generadas por el entorno de co-simulación `LLMSimulator + BookSim2` bajo distribuciones asimétricas de tokens MoE (`skewness > 0`), emergen dos cuestiones críticas sobre la correspondencia entre nuestro modelo de red en chip (NoC) / interconexión y la física real de los clústeres de GPUs NVIDIA modernos (en especial **NVIDIA Blackwell B100**):
+
+- **Premisa 1 (Topología Lógica del Tráfico MoE):** Las operaciones `MoEScatter` (*Dispatch*) y `MoEGather` (*Combine*) operan en la práctica como conjuntos de transferencias punto a punto (*unicast*) de tamaño variable por cada par origen–destino `(src, dst)`, quedando excluidas las optimizaciones colectivas basadas en *broadcast* o *multicast* hardware como NVLink SHARP (`NVLS`) en modelos como **Mixtral 8x7B** y **DeepSeek-V3**.
+- **Premisa 2 (Sincronización Emisor–Receptor y Bloqueos `NETWORK_STALL`):** Cuando una GPU rápida termina antes su cómputo (`ExpertFFN` o `Attention`), el comportamiento de su inyección hacia una GPU receptora más lenta —y la aparición de un bloqueo previo `NETWORK_STALL` antes de transmitir— depende directamente de si la pila de comunicación emplea un protocolo bilateral sincronizado (**`Two-Sided NCCL AllToAllv`**) o un protocolo unilateral asíncrono sobre memoria simétrica (**`One-Sided DeepEP`**).
+
+---
+
+## 11.2. Premisa 1 — Naturaleza Unicast de Carga Variable en `MoEScatter` y `MoEGather`
+
+La evidencia documental oficial de **NVIDIA NCCL**, **Megatron-LM** y **DeepSeek-AI** confirma que la **Premisa 1 es exacta y fiel al hardware real**:
+
+1. **Descomposición de `AllToAllv` en Primitivas Punto a Punto (`ncclSend` / `ncclRecv`):**
+   - A diferencia de primitivas simétricas como `AllReduce` o `AllGather`, la biblioteca **NVIDIA NCCL** (incluyendo ramas modernas como NCCL 2.24 con *User Buffer Registration* para `Ring`/`Tree`) no implementa un kernel monolítico único para `AllToAllv`. Tal como detalla la documentación oficial de NCCL sobre comunicaciones punto a punto, un intercambio `AllToAllv` —donde cada rango envía $N_{i \to j}$ elementos distintos a cada rango destino $j$— se construye envolviendo llamadas bilaterales `ncclSend()` y `ncclRecv()` dentro de una región agrupada (`ncclGroupStart()` / `ncclGroupEnd()`) para evitar interbloqueos por serialización.
+   - En **NVIDIA Megatron-LM (Megatron-Core)**, el módulo `MoEAlltoAllTokenDispatcher` (`--moe-token-dispatcher-type alltoall`) permuta localmente los *tokens* en **Mixtral 8x7B** (`--num-experts 8 --moe-router-topk 2`) agrupándolos por experto destino e invocando `AllToAll` / `AllToAllv` de modo que cada GPU reciba exclusivamente los *tokens* asignados a sus expertos locales, evitando explícitamente el desperdicio de ancho de banda que supondría difundir todos los *tokens* a todos los nodos.
+
+2. **Inviabilidad Física de `Broadcast` y `NVLS Multicast` en Enrutamiento Dinámico Top-$k$:**
+   - **NVLink SHARP (`NVLS` Multicast):** Introducido en NVSwitch de 3.ª generación (Hopper H100) y escalado con **NVLink 5** (1,8 TB/s bidireccionales por GPU en arquitectura Blackwell B100/B200/GB200), `NVLS` acelera operaciones donde el conjunto receptor es idéntico y la carga útil es común o reducible homogéneamente (`AllReduce`, `AllGather`).
+   - **En `MoEScatter` (Dispatch):** En cada paso de decodificación y en cada capa MoE, cada *token* $t$ elige dinámicamente un subconjunto reducido de expertos destino ($\text{Top-2}$ sobre 8 en Mixtral; $\text{Top-8}$ sobre 256 micro-expertos en DeepSeek-V3). Enviar paquetes por *broadcast* a todo el clúster multiplicaría el volumen de tráfico de entrada en HBM y puertos NVLink por un factor proporcional a $P/k$, saturando innecesariamente la interconexión; mientras que crear grupos *multicast* `NVLS` dinámicos por subconjunto cambiante token a token resulta inviable por el coste de reconfiguración en los *switches*.
+   - **En `MoEGather` (Combine):** Cada *token* procesado retorna exclusivamente a la GPU propietaria de su secuencia original, ponderado por su peso de enrutamiento $g_{t,e}$ específico. Por definición matemática, la matriz de tráfico de retorno transporta **datos disjuntos y privados por pareja `(src, dst)`**, excluyendo cualquier semántica de *broadcast* o *multicast*.
+
+---
+
+## 11.3. Premisa 2 — Causalidad Emisor-Receptor y Solapamiento Cómputo-Red en Silicio B100
+
+La validación de la **Premisa 2** distingue dos arquitecturas reales de ejecución sobre silicio GPU:
+
+| Dimensión Técnica | Modo 1: `Two-Sided NCCL` (`AllToAllv` Sincronizado) | Modo 2: `One-Sided DeepEP` (Memoria Simétrica `Put`) |
+| :--- | :--- | :--- |
+| **Referencia Industrial** | PyTorch Distributed, Megatron-LM, vLLM estándar | **`deepseek-ai/DeepEP`** (DeepSeek-V3 / R1), NVSHMEM |
+| **Primitiva Subyacente** | `ncclGroupStart` + `ncclSend` / `ncclRecv` | *One-Sided RMA Put* en búfer simétrico `EPBuffer` |
+| **Sincronización y Control** | Protocolo *Simple* / *LL* con colas FIFO de conexión (`connFifo`) en memoria GPU/host y ordenación estricta por *CUDA Streams* | Búferes pre-asignados en HBM3e; envío dirigido desde GPU (*IBGDA* / NVLink *Copy Engines* / *TMA* desacoplados de los SMs) |
+| **Condición de Inyección** | $\text{ready\_cycle}(\text{src} \to \text{dst}) = \max(\Delta t[\text{src}],\; \Delta t[\text{dst}])$ | $\text{ready\_cycle}(\text{src} \to \text{dst}) = \Delta t[\text{src}]$ |
+| **Solapamiento Red–Cómputo** | No entre fases de un par `src–dst`; la GPU rápida sufre pre-stall hasta que el receptor alcanza el kernel colectivo | **Sí:** la GPU rápida deposita datos en la HBM3e de la GPU destino mientras esta última sigue ejecutando `ExpertFFN` / `Attention` |
+| **Compatibilidad GPU** | **Universal:** `A100` (SM80), `H100` (SM90), `B100` / `B200` (SM100) | **Hopper (SM90) y Blackwell (SM100):** `H100`, `B100`, `B200` (incompatibilidad arquitectónica oficial con `A100` SM80 por ausencia de TMA y limitaciones de asincronía/IBGDA) |
+
+En **NVIDIA Ampere (`A100`, SM80, NVLink 3.0)**, DeepEP especifica oficialmente **Hopper (SM90)** como arquitectura base mínima debido a la necesidad de aceleradores hardware de copia asíncrona (**Tensor Memory Accelerator — TMA**), barreras cooperativas de clúster y capacidades avanzadas de envío iniciado por GPU (**IBGDA — InfiniBand GPUDirect Async** / NVSHMEM), además de carecer de soporte nativo FP8 para GEMM agrupado (`DeepGEMM`). Por ello, aunque las GPUs `H100`, `B100` y `B200` ejecutan de forma nativa tanto `Two-Sided NCCL` como `One-Sided DeepEP`, `A100` queda restringida de forma segura al protocolo `Two-Sided NCCL`.
+
+---
+
+## 11.4. Implementación Dual en el Co-Simulador (C++, CLI y Workbench `LLMSimulator-ICNoC`)
+
+### 1. Motor C++ (`hardware_config.h`, `eval/test.cpp`, `communication.cpp`)
+- **Enumerado tipado y retrocompatibilidad:** En [`hardware_config.h`](file:///home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/hardware_config.h#L10-L23) se define `enum class CommProtocol { TWO_SIDED_NCCL, ONE_SIDED_DEEPEP };` con valor por defecto `CommProtocol::TWO_SIDED_NCCL` en `SystemConfig`. En [`eval/test.cpp`](file:///home/igilolt/Escritorio/TFM/LLMSimulator/eval/test.cpp#L91-L108) se lee opcionalmente `system.comm_protocol` desde `config.yaml` (manteniendo compatibilidad total con archivos previos sin esta clave) y se aplica el salvaguarda hardware que revierte a `two_sided_nccl` con aviso en `stderr` si se solicita `one_sided_deepep` sobre `A100`.
+- **Oráculo unificado BookSim2 y segmentación sin huecos ni solapamientos:** En [`communication.cpp`](file:///home/igilolt/Escritorio/TFM/LLMSimulator/src/module/communication.cpp#L65-L240), los métodos `MoEScatter::forward()` y `MoEGather::forward()` delegan la simulación ciclo a ciclo en `run_moe_booksim_simulation()` y el registro en trazas `.trc` en `commit_gpu_comm_trace()`:
+  - **Inyección:** Para cada paquete `src -> dst`, el ciclo relativo de creación es $\text{ready\_cycle} = \Delta t[\text{src}]$ en `ONE_SIDED_DEEPEP` y $\text{ready\_cycle} = \max(\Delta t[\text{src}],\; \Delta t[\text{dst}])$ en `TWO_SIDED_NCCL`.
+  - **Desglose temporal en `ONE_SIDED_DEEPEP` para cada GPU $d$:**
+    - `pre_stall_ns = 0.0` (eliminación completa del bloqueo previo al envío).
+    - $\text{tx\_end}[d]$: último ciclo relativo en que $d$ inyecta o retira sus propios paquetes salientes ($\Delta t[d]$ si no transmite).
+    - $\text{rx\_complete}[d] = \max(\Delta t[d],\; \text{max\_relative\_rx\_atime}[d])$: los paquetes recibidos mientras $d$ aún computaba ($\le \Delta t[d]$) quedan depositados en HBM3e con coste nulo para el reloj de cómputo de $d$.
+    - $\text{active\_comm\_ns} = \text{tx\_end}[d] - \Delta t[d]$ registrado como `moe_scatter` / `moe_gather` a partir de $t_{\text{src}}[d]$.
+    - $\text{post\_stall\_ns} = \text{target\_end}[d] - \text{tx\_end}[d]$ registrado como `NETWORK_STALL` post-colectivo (con $\text{target\_end}[d] = \max(\text{tx\_end}[d], \text{rx\_complete}[d])$ en `MoEScatter` para liberar de inmediato `ExpertFFN`, y $\text{target\_end}[d] = \text{total\_cycles}$ en `MoEGather` hasta la barrera BSP global `sync_for_moe_gather`).
+
+### 2. CLI (`run_sim.py`) e Interfaz Web `LLMSimulator-ICNoC` (`gui/`)
+- **CLI ([`run_sim.py`](file:///home/igilolt/Escritorio/TFM/LLMSimulator/run_sim.py#L27-L190)):** Incorpora `--gpu_gen {B100,H100,B200,A100}` y `--comm_protocol {two_sided_nccl,one_sided_deepep}` con comprobación de compatibilidad `A100`.
+- **Workbench Web (`sim_runner.py`, `trace_parser.py`, `analysis_gui.py`, `index.html`, `app.js`):**
+  - **Pestaña 1:** Selector `#cfg-comm-protocol` con preselección inteligente según modelo/GPU (`DeepSeek-V3` sugiere `one_sided_deepep` en `H100`/`B100`/`B200`; `Mixtral` sugiere `two_sided_nccl`; `A100` deshabilita `one_sided_deepep` y muestra alerta informativa; `LLaMA` deshabilita el selector al ser denso) y actualización en vivo del comando CLI.
+  - **Pestañas 2, 3 y 4:** Propagación automática de `comm_protocol` y `gpu_gen` en `config.yaml` y en las APIs `/api/results/summary`, `/api/history/list`, `/api/analysis/compare` (nueva columna `Protocolo MoE` y exportación CSV) y `/api/results/topology`, mostrando insignias distintivas (`Two-Sided NCCL` frente a `One-Sided DeepEP`) en todas las vistas.
+
+---
+
+## 11.5. Validación Experimental Comparativa (A/B Benchmark en NVIDIA B100)
+
+Se ejecutaron dos simulaciones idénticas sobre **NVIDIA B100** (**`DeepSeek-V3`**, Malla `4x2` AnyNet de 8 GPUs, `VCs=4`, `Batch Size=32`, `Input Len=1024`, `Output Len=2`, `Iter=2`, `Skewness Zipf=0.6`), variando únicamente `comm_protocol`:
+
+| Métrica (Última Iteración — Steady-State) | Ejecución A: `Two-Sided NCCL` | Ejecución B: `One-Sided DeepEP` | Variación (B vs. A) |
+| :--- | :---: | :---: | :---: |
+| **Wall-Clock Total (µs)** | `14.866,03 µs` | `14.862,29 µs` | `-3,74 µs` (`-0,03%`) |
+| **Cómputo GPU (µs / %)** | `7.485,29 µs` (`50,4%`) | `7.485,29 µs` (`50,4%`) | Idéntico (`0,0%`) |
+| **Tránsito Activo NoC (µs / %)** | `6.433,37 µs` (`43,3%`) | `2.139,01 µs` (`14,4%`) | **`-4.294,36 µs` (`-66,7%`)** |
+| **Stalls de Barrera BSP (µs / %)** | `947,37 µs` (`6,4%`) | `5.238,00 µs` (`35,2%`) | `+4.290,63 µs` (desbloqueado a barrera) |
+| **Primitiva `MoE Scatter` (µs)** | `1.595,50 µs` | `1.273,13 µs` | **`-322,37 µs` (`-20,2%`)** |
+| **Primitiva `MoE Gather` activa (µs)** | `4.837,87 µs` | `865,87 µs` | **`-3.972,00 µs` (`-82,1%`)** |
+| **GPUs con `NETWORK_STALL` pre-Gather #1** | `1` (`GPU 7`: `4.510 ns` de pre-stall) | **`0` (Todas inician en $\Delta t[d]$)** | **Eliminación total de pre-stall** |
+| **Ciclo creación `G7 -> G0` en `Gather #1`** | `105.295 c` (bloqueado hasta fin de `GPU 0`) | **`0 c` (`Receive_Cycle = 35 c`)** | **Solapado `105.356 ns` antes con `GPU 0`** |
+| **Tasa activa $\lambda$ (`flits/ciclo/nodo`)** | `0,1734` | `0,1687` | `-0,0047` |
+| **Latencia media de flit / paquete (`c`)** | `5.543,7 c` / `12.580,6 c` | `6.479,0 c` / `13.261,2 c` | Refleja el pico de salida concentrado de `G0` |
+
+### Interpretación Física y Arquitectónica de los Resultados A/B
+1. **Confirmación causal paquete a paquete en `Gather #1` (`Op_Start_NS = 335.383 ns` en DeepEP vs. `336.131 ns` en NCCL):**
+   - En **`two_sided_nccl`**, la GPU más rápida (`GPU 7`, fin de `ExpertFFN` en $\Delta t=0$) sufrió **`4.510 ns` de `NETWORK_STALL` previo** antes de inyectar su primer paquete hacia `GPU 4` (`Creation_Cycle = 4.510`), y el flujo `G7 -> G0` quedó completamente bloqueado hasta el ciclo `105.295`.
+   - En **`one_sided_deepep`**, `GPU 7` inyectó el paquete `PID 1080240` (`G7 -> G0`) en **`Creation_Cycle = 0`** y lo depositó en la HBM3e de `GPU 0` en el ciclo **`35`** (`335.418 ns`), **más de `105 µs` antes** de que `GPU 0` concluyera su `ExpertFFN` ($\Delta t[0] = 105.391\text{ ns}$). `GPU 7` completó toda su transmisión activa de `moe_gather` en **`6.060 ns`** (`335.383 -> 341.443 ns`) y pasó a un `NETWORK_STALL` post-colectivo explícito (`146.734 ns`) esperando los paquetes de retorno de las GPUs más cargadas.
+2. **Desenmascaramiento del verdadero cuello de botella bajo alto *skew* Zipfiano (`0.6`):**
+   - Bajo `skewness = 0.6`, la `GPU 0` concentra `5.264` de los `12.600` paquetes de `Gather #1` (`41,8%` del tráfico saliente total desde un único puerto de inyección NIC tras finalizar en $\Delta t = 105.391\text{ c}$), imponiendo una cola de salida de `47.403 c` al final de la iteración que limita la ganancia neta de *Wall-Clock* en `Gather` (`-3,74 µs`), mientras que en `MoEScatter` —donde las llegadas están más equilibradas— el solapamiento unilateral reduce la latencia de la colectiva en un **`-20,2%` (`322,37 µs`)**.
+   - A nivel analítico, `Two-Sided NCCL` inflaba artificialmente el tiempo atribuido a tránsito de red (`43,3%` frente a `14,4%` real en `One-Sided DeepEP`) al mantener las GPUs rápidas bloqueadas dentro del bloque `moe_gather`; al activar `One-Sided DeepEP`, los visores cronográficos de `LLMSimulator-ICNoC` separan limpiamente el tránsito efectivo de red (`14,4%`) de la espera pura por desbalanceo computacional entre expertos (`35,2%`).
+3. **Verificación CLI ↔ GUI y compatibilidad `A100`:** `analyze_traces.py` y las rutas REST `/api/results/summary` y `/api/analysis/compare` devolvieron idénticas cifras decimal a decimal en ambas ejecuciones, y tanto la CLI (`--gpu_gen A100 --comm_protocol one_sided_deepep`) como la API REST (`POST /api/run`, `HTTP 400`) aplicaron el bloqueo/fallback hacia `two_sided_nccl`.
+
+---
+
+*Fin del Documento Maestro - TFM Technical Bible (Diciembre 2026)*
 
 

@@ -7,6 +7,22 @@
 
 namespace llm_system {
 
+enum class CommProtocol {
+  TWO_SIDED_NCCL,
+  ONE_SIDED_DEEPEP
+};
+
+inline std::string comm_protocol_to_string(CommProtocol proto) {
+  return (proto == CommProtocol::ONE_SIDED_DEEPEP) ? "one_sided_deepep" : "two_sided_nccl";
+}
+
+inline CommProtocol parse_comm_protocol(const std::string& raw) {
+  if (raw == "one_sided_deepep" || raw == "deepep" || raw == "ONE_SIDED_DEEPEP") {
+    return CommProtocol::ONE_SIDED_DEEPEP;
+  }
+  return CommProtocol::TWO_SIDED_NCCL;
+}
+
 struct PIMHWConfig {
   ProcessorType type = ProcessorType::GPU;
 
@@ -156,6 +172,7 @@ class SystemConfig {
 
   int num_cube; //8: for HBM3E (B100), 5 for HBM3 (H100)
   int num_logic_cube;
+  CommProtocol comm_protocol = CommProtocol::TWO_SIDED_NCCL;
   // Device
 };
 

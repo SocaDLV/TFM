@@ -295,7 +295,9 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                     "skewness": float(query.get("skewness", [0.0])[0]) if query.get("skewness") else 0.0,
                     "tensor_degree": int(query.get("tensor_degree", [1])[0]) if query.get("tensor_degree", ["1"])[0].isdigit() else 1,
                     "vcs": int(query.get("vcs", [4])[0]) if query.get("vcs", ["4"])[0].isdigit() else 4,
-                    "routing": query.get("routing", ["dim_order"])[0]
+                    "routing": query.get("routing", ["dim_order"])[0],
+                    "gpu_gen": query.get("gpu_gen", ["B100"])[0],
+                    "comm_protocol": query.get("comm_protocol", ["two_sided_nccl"])[0]
                 }
                 data = get_topology_traffic_data(folder_path=None, iteration=iteration, op_filter=op_filter, preview_params=preview_params)
                 self._send_json(200, data)

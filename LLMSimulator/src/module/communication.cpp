@@ -25,6 +25,7 @@ public:
     static std::map<std::string, std::map<int, double>> cached_latency_per_gpu;
     static std::map<std::string, std::map<int, double>> cached_pre_stall_per_gpu;
     static std::map<std::string, std::map<int, double>> cached_active_comm_per_gpu;
+    static std::map<std::string, std::map<int, double>> cached_post_stall_per_gpu;
     static int total_injected;
     static int total_received;
     static bool initialized;
@@ -52,6 +53,7 @@ std::map<std::string, double> BookSimCoSimManager::cached_latency;
 std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_latency_per_gpu;
 std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_pre_stall_per_gpu;
 std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_active_comm_per_gpu;
+std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_post_stall_per_gpu;
 int BookSimCoSimManager::total_injected = 0;
 int BookSimCoSimManager::total_received = 0;
 bool BookSimCoSimManager::initialized = false;
@@ -59,6 +61,191 @@ int BookSimCoSimManager::scatter_op_counter = 0;
 int BookSimCoSimManager::gather_op_counter = 0;
 int BookSimCoSimManager::allreduce_op_counter = 0;
 double BookSimCoSimManager::last_device_time = -1.0;
+
+namespace {
+
+/**
+ * Steps BookSim2 cycle-by-cycle for an asymmetric MoE collective and tracks
+ * per-GPU TX/RX timestamps and pre/active/post stalls.
+ */
+void run_moe_booksim_simulation(
+    const char* op_label,
+    int op_counter,
+    const std::string& layer_name,
+    double t_min,
+    int total_num_device,
+    const std::vector<double>& t_src,
+    const std::vector<int>& delta_t,
+    const std::map<int, std::vector<PendingPacket>>& packets_by_cycle,
+    int total_packets_to_inject,
+    llm_system::CommProtocol protocol,
+    bool enforce_global_barrier) {
+  if (op_counter <= 5) {
+    std::cout << "[COSIM_ORACLE] " << op_label << " #" << op_counter
+              << " [" << llm_system::comm_protocol_to_string(protocol) << "]"
+              << " (" << layer_name << ") t_min=" << t_min << " ns, t_src=[";
+    for (int s = 0; s < total_num_device; s++) {
+      std::cout << "G" << s << ":" << t_src[s] << (s == total_num_device - 1 ? "" : ", ");
+    }
+    std::cout << "]" << std::endl;
+  }
+
+  int cycles = 0;
+  int total_injected = 0;
+  int total_received = 0;
+  std::vector<int> first_tx_inj(total_num_device, -1);
+  std::vector<int> max_relative_tx_inj(total_num_device, -1);
+  std::vector<int> first_rx_arrival(total_num_device, -1);
+  std::vector<int> max_relative_rx_atime(total_num_device, -1);
+  std::vector<int> max_relative_tx_retire(total_num_device, -1);
+
+  BookSimPacketInfo pkt_info;
+  while (total_received < total_packets_to_inject || total_injected < total_packets_to_inject) {
+    auto it = packets_by_cycle.find(cycles);
+    if (it != packets_by_cycle.end()) {
+      for (const auto& pkt : it->second) {
+        BookSim_InjectPacket(pkt.src, pkt.dst, pkt.flits);
+        total_injected++;
+        if (first_tx_inj[pkt.src] < 0) first_tx_inj[pkt.src] = cycles;
+        if (cycles > max_relative_tx_inj[pkt.src]) max_relative_tx_inj[pkt.src] = cycles;
+      }
+    }
+
+    BookSim_AdvanceCycle();
+    cycles++;
+
+    while (BookSim_CheckReceived(pkt_info)) {
+      total_received++;
+      int rel_atime = cycles;
+      if (first_rx_arrival[pkt_info.dst] < 0) first_rx_arrival[pkt_info.dst] = rel_atime;
+      if (rel_atime > max_relative_rx_atime[pkt_info.dst]) max_relative_rx_atime[pkt_info.dst] = rel_atime;
+      if (rel_atime > max_relative_tx_retire[pkt_info.src]) max_relative_tx_retire[pkt_info.src] = rel_atime;
+    }
+
+    if (cycles > 10000000) {
+      std::cerr << "[WARNING] BookSim2 " << op_label << " exceeded 10M cycles. Breaking." << std::endl;
+      break;
+    }
+  }
+
+  double op_latency_ns = cycles * 1.0;
+  BookSimCoSimManager::cached_latency[layer_name] = op_latency_ns;
+  BookSim_FinishOperation(t_min + op_latency_ns);
+
+  const bool is_deepep = (protocol == llm_system::CommProtocol::ONE_SIDED_DEEPEP);
+
+  for (int d = 0; d < total_num_device; d++) {
+    double pre_stall_ns = 0.0;
+    double active_comm_ns = 0.0;
+    double post_stall_ns = 0.0;
+
+    if (is_deepep) {
+      // One-Sided DeepEP: sender immediately issues Put into pre-allocated HBM3e EPBuffer.
+      // Incoming writes arriving before delta_t[d] overlap silently with local compute.
+      int tx_end = delta_t[d];
+      if (first_tx_inj[d] >= 0) {
+        tx_end = std::max(delta_t[d], std::max(max_relative_tx_inj[d], max_relative_tx_retire[d]));
+      }
+      int rx_complete = (max_relative_rx_atime[d] > delta_t[d]) ? max_relative_rx_atime[d] : delta_t[d];
+      int target_end = enforce_global_barrier
+          ? std::max(cycles, std::max(tx_end, rx_complete))
+          : std::max(tx_end, rx_complete);
+
+      pre_stall_ns = 0.0;
+      active_comm_ns = std::max(0.0, static_cast<double>(tx_end - delta_t[d]));
+      post_stall_ns = std::max(0.0, static_cast<double>(target_end - tx_end));
+    } else {
+      // Two-Sided NCCL AllToAllv: synchronized stream/buffer handshake between sender & receiver.
+      int first_active = delta_t[d];
+      if (first_tx_inj[d] >= 0 && first_rx_arrival[d] >= 0) {
+        first_active = std::min(first_tx_inj[d], first_rx_arrival[d]);
+      } else if (first_tx_inj[d] >= 0) {
+        first_active = first_tx_inj[d];
+      } else if (first_rx_arrival[d] >= 0) {
+        first_active = first_rx_arrival[d];
+      }
+
+      int last_active = std::max(delta_t[d], first_active);
+      if (max_relative_rx_atime[d] > last_active) last_active = max_relative_rx_atime[d];
+      if (max_relative_tx_inj[d] > last_active) last_active = max_relative_tx_inj[d];
+      if (max_relative_tx_retire[d] > last_active) last_active = max_relative_tx_retire[d];
+
+      if (first_active > delta_t[d]) {
+        pre_stall_ns = static_cast<double>(first_active - delta_t[d]);
+      }
+      active_comm_ns = std::max(0.0, static_cast<double>(last_active - first_active));
+      post_stall_ns = 0.0;
+    }
+
+    BookSimCoSimManager::cached_latency_per_gpu[layer_name][d] = pre_stall_ns + active_comm_ns + post_stall_ns;
+    BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][d] = pre_stall_ns;
+    BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][d] = active_comm_ns;
+    BookSimCoSimManager::cached_post_stall_per_gpu[layer_name][d] = post_stall_ns;
+  }
+}
+
+/**
+ * Applies pre-stall, active collective, and post-stall chronological intervals
+ * to device->status.device_time and emits exact .trc trace records.
+ */
+void commit_gpu_comm_trace(
+    llm_system::Device::Ptr device,
+    const llm_system::Tensor::Ptr& ref_tensor,
+    const std::string& layer_name,
+    int total_num_device) {
+  const int my_rank = device->device_total_rank;
+  const double pre_stall_ns = BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][my_rank];
+  const double active_comm_ns = BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][my_rank];
+  const double post_stall_ns = BookSimCoSimManager::cached_post_stall_per_gpu[layer_name][my_rank];
+  const double network_latency_ns = pre_stall_ns + active_comm_ns + post_stall_ns;
+
+  if (ref_tensor->parallel_execution && !device->config.communication_hiding) {
+    if (ref_tensor->isPerformHigh()) {
+      device->status.high_time += network_latency_ns;
+    } else {
+      device->status.low_time += network_latency_ns;
+    }
+  }
+
+  time_ns curr_time = device->status.device_time;
+
+  if (pre_stall_ns > 0.0) {
+    time_ns stall_end = curr_time + pre_stall_ns;
+    device->log_tfm_event(curr_time, stall_end, "NETWORK_STALL",
+                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(pre_stall_ns));
+    curr_time = stall_end;
+  }
+
+  if (active_comm_ns > 0.0) {
+    time_ns comm_end = curr_time + active_comm_ns;
+    device->log_tfm_event(curr_time, comm_end, layer_name,
+                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(active_comm_ns));
+    curr_time = comm_end;
+  }
+
+  if (post_stall_ns > 0.0) {
+    time_ns post_end = curr_time + post_stall_ns;
+    device->log_tfm_event(curr_time, post_end, "NETWORK_STALL",
+                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(post_stall_ns));
+    curr_time = post_end;
+  }
+
+  device->status.device_time = curr_time;
+
+  BookSimCoSimManager::calls_per_module[layer_name]++;
+  if (BookSimCoSimManager::calls_per_module[layer_name] == total_num_device) {
+    BookSimCoSimManager::calls_per_module[layer_name] = 0;
+    BookSimCoSimManager::cached_latency.erase(layer_name);
+    BookSimCoSimManager::cached_latency_per_gpu.erase(layer_name);
+    BookSimCoSimManager::cached_pre_stall_per_gpu.erase(layer_name);
+    BookSimCoSimManager::cached_active_comm_per_gpu.erase(layer_name);
+    BookSimCoSimManager::cached_post_stall_per_gpu.erase(layer_name);
+    BookSimCoSimManager::total_injected = 0;
+    BookSimCoSimManager::total_received = 0;
+  }
+}
+
+}  // namespace
 // --- FIN CÓDIGO TFM ---
 
 namespace llm_system {
@@ -322,7 +509,7 @@ Tensor::Ptr MoEScatter::forward(const Tensor::Ptr input,
   int ne_tp_dg = device->model_config.ne_tp_dg;
   int e_tp_dg = device->model_config.e_tp_dg;
   std::string layer_name = this->name;
-  double network_latency_ns = 0.0;
+  const CommProtocol proto = device->config.comm_protocol;
 
   // --- INICIO CÓDIGO TFM: ORÁCULO SCATTER ---
   if (BookSimCoSimManager::calls_per_module[layer_name] == 0) {
@@ -389,7 +576,9 @@ Tensor::Ptr MoEScatter::forward(const Tensor::Ptr input,
                           if (payload == 0) payload = MTU;
                           int flits = (payload + HEADER_SIZE + FLIT_SIZE - 1) / FLIT_SIZE;
                           
-                          int ready_cycle = std::max(delta_t[src], delta_t[dst]);
+                          const int ready_cycle = (proto == CommProtocol::ONE_SIDED_DEEPEP)
+                              ? delta_t[src]
+                              : std::max(delta_t[src], delta_t[dst]);
                           packets_by_cycle[ready_cycle].push_back({src, dst, flits, ready_cycle});
                           total_packets_to_inject++;
                       }
@@ -398,149 +587,13 @@ Tensor::Ptr MoEScatter::forward(const Tensor::Ptr input,
           }
       }
 
-      if (BookSimCoSimManager::scatter_op_counter <= 5) {
-          std::cout << "[COSIM_ORACLE] Scatter #" << BookSimCoSimManager::scatter_op_counter
-                    << " (" << layer_name << ") t_min=" << t_min << " ns, t_src=[";
-          for (int s = 0; s < total_num_device; s++) {
-              std::cout << "G" << s << ":" << t_src[s] << (s == total_num_device - 1 ? "" : ", ");
-          }
-          std::cout << "]" << std::endl;
-      }
-
-      int cycles = 0;
-      int total_injected = 0;
-      int total_received = 0;
-      std::vector<int> first_tx_inj(total_num_device, -1);
-      std::vector<int> max_relative_tx_inj(total_num_device, -1);
-      std::vector<int> first_rx_arrival(total_num_device, -1);
-      std::vector<int> max_relative_rx_atime(total_num_device, -1);
-      std::vector<int> max_relative_tx_retire(total_num_device, -1);
-
-      BookSimPacketInfo pkt_info;
-      while (total_received < total_packets_to_inject || total_injected < total_packets_to_inject) {
-          auto it = packets_by_cycle.find(cycles);
-          if (it != packets_by_cycle.end()) {
-              for (const auto& pkt : it->second) {
-                  BookSim_InjectPacket(pkt.src, pkt.dst, pkt.flits);
-                  total_injected++;
-                  if (first_tx_inj[pkt.src] < 0) {
-                      first_tx_inj[pkt.src] = cycles;
-                  }
-                  if (cycles > max_relative_tx_inj[pkt.src]) {
-                      max_relative_tx_inj[pkt.src] = cycles;
-                  }
-              }
-          }
-
-          BookSim_AdvanceCycle();
-          cycles++;
-
-          while (BookSim_CheckReceived(pkt_info)) { 
-              total_received++;
-              int rel_atime = cycles;
-              if (first_rx_arrival[pkt_info.dst] < 0) {
-                  first_rx_arrival[pkt_info.dst] = rel_atime;
-              }
-              if (rel_atime > max_relative_rx_atime[pkt_info.dst]) {
-                  max_relative_rx_atime[pkt_info.dst] = rel_atime;
-              }
-              if (rel_atime > max_relative_tx_retire[pkt_info.src]) {
-                  max_relative_tx_retire[pkt_info.src] = rel_atime;
-              }
-          }
-
-          if (cycles > 10000000) {
-              std::cerr << "[WARNING] BookSim2 Scatter exceeded 10M cycles. Breaking." << std::endl;
-              break;
-          }
-      }
-
-      double op_latency_ns = cycles * 1.0;
-      BookSimCoSimManager::cached_latency[layer_name] = op_latency_ns;
-
-      double op_end_ns = t_min + op_latency_ns;
-      BookSim_FinishOperation(op_end_ns);
-
-      // Calcular para cada GPU: primer ciclo activo, ultimo ciclo activo, pre_stall y active_comm
-      for (int d = 0; d < total_num_device; d++) {
-          int first_active = delta_t[d];
-          if (first_tx_inj[d] >= 0 && first_rx_arrival[d] >= 0) {
-              first_active = std::min(first_tx_inj[d], first_rx_arrival[d]);
-          } else if (first_tx_inj[d] >= 0) {
-              first_active = first_tx_inj[d];
-          } else if (first_rx_arrival[d] >= 0) {
-              first_active = first_rx_arrival[d];
-          }
-
-          int last_active = delta_t[d];
-          if (max_relative_rx_atime[d] > last_active) last_active = max_relative_rx_atime[d];
-          if (max_relative_tx_inj[d] > last_active) last_active = max_relative_tx_inj[d];
-          if (max_relative_tx_retire[d] > last_active) last_active = max_relative_tx_retire[d];
-
-          if (last_active < first_active) {
-              last_active = first_active;
-          }
-
-          double pre_stall_ns = 0.0;
-          if (first_active > delta_t[d]) {
-              pre_stall_ns = (double)(first_active - delta_t[d]);
-          }
-          double active_comm_ns = (double)(last_active - first_active);
-          if (active_comm_ns < 0.0) active_comm_ns = 0.0;
-          double total_lat_ns = pre_stall_ns + active_comm_ns;
-
-          BookSimCoSimManager::cached_latency_per_gpu[layer_name][d] = total_lat_ns;
-          BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][d] = pre_stall_ns;
-          BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][d] = active_comm_ns;
-      }
+      run_moe_booksim_simulation(
+          "Scatter", BookSimCoSimManager::scatter_op_counter, layer_name,
+          t_min, total_num_device, t_src, delta_t, packets_by_cycle,
+          total_packets_to_inject, proto, false);
   }
 
-  // Cada GPU lee su latencia individualizada
-  int my_rank = device->device_total_rank;
-  double pre_stall_ns = BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][my_rank];
-  double active_comm_ns = BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][my_rank];
-  network_latency_ns = pre_stall_ns + active_comm_ns;
-
-  // Aplicar latencia al reloj. Esto se guardará de forma NATIVA en el .trc
-  if (input->parallel_execution && !device->config.communication_hiding) {
-    if (input->isPerformHigh()) {
-      device->status.high_time += network_latency_ns;
-    } else {
-      device->status.low_time += network_latency_ns;
-    }
-  }
-
-  time_ns curr_time = device->status.device_time;
-
-  // 1. Registrar NETWORK_STALL pre-colectivo si la GPU esperó a sus interlocutores
-  if (pre_stall_ns > 0.0) {
-    time_ns stall_end = curr_time + pre_stall_ns;
-    std::string stall_details = "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(pre_stall_ns);
-    device->log_tfm_event(curr_time, stall_end, "NETWORK_STALL", stall_details);
-    curr_time = stall_end;
-  }
-
-  // 2. Registrar colectiva activa (moe_scatter)
-  if (active_comm_ns > 0.0) {
-    time_ns comm_end = curr_time + active_comm_ns;
-    std::string comm_details = "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(active_comm_ns);
-    device->log_tfm_event(curr_time, comm_end, layer_name, comm_details);
-    curr_time = comm_end;
-  }
-
-  device->status.device_time = curr_time;
-
-  // Gestionar el ciclo de vida del Oráculo
-  BookSimCoSimManager::calls_per_module[layer_name]++;
-  if (BookSimCoSimManager::calls_per_module[layer_name] == total_num_device) {
-      BookSimCoSimManager::calls_per_module[layer_name] = 0;
-      BookSimCoSimManager::cached_latency.erase(layer_name);
-      BookSimCoSimManager::cached_latency_per_gpu.erase(layer_name);
-      BookSimCoSimManager::cached_pre_stall_per_gpu.erase(layer_name);
-      BookSimCoSimManager::cached_active_comm_per_gpu.erase(layer_name);
-      BookSimCoSimManager::total_injected = 0;
-      BookSimCoSimManager::total_received = 0;
-  }
+  commit_gpu_comm_trace(device, input, layer_name, total_num_device);
   // --- FIN CÓDIGO TFM ---
 
   return output;
@@ -564,11 +617,13 @@ TensorVec MoEGather::forward(const TensorVec input_vec,
     return input_vec;
   }
 
+  BookSimCoSimManager::Init();
+
   int e_tp_dg = device->model_config.e_tp_dg;
   int ne_tp_dg = device->model_config.ne_tp_dg;
   int total_num_device = device->config.num_device * device->config.num_node;
   std::string layer_name = this->name;
-  double network_latency_ns = 0.0;
+  const CommProtocol proto = device->config.comm_protocol;
 
   // --- INICIO CÓDIGO TFM: ORÁCULO GATHER ---
   if (BookSimCoSimManager::calls_per_module[layer_name] == 0) {
@@ -639,7 +694,9 @@ TensorVec MoEGather::forward(const TensorVec input_vec,
                           if (payload == 0) payload = MTU;
                           int flits = (payload + HEADER_SIZE + FLIT_SIZE - 1) / FLIT_SIZE;
                           
-                          int ready_cycle = std::max(delta_t[src], delta_t[dst]);
+                          const int ready_cycle = (proto == CommProtocol::ONE_SIDED_DEEPEP)
+                              ? delta_t[src]
+                              : std::max(delta_t[src], delta_t[dst]);
                           packets_by_cycle[ready_cycle].push_back({src, dst, flits, ready_cycle});
                           total_packets_to_inject++;
                       }
@@ -648,147 +705,13 @@ TensorVec MoEGather::forward(const TensorVec input_vec,
           }
       }
 
-      if (BookSimCoSimManager::gather_op_counter <= 5) {
-          std::cout << "[COSIM_ORACLE] Gather #" << BookSimCoSimManager::gather_op_counter
-                    << " (" << layer_name << ") t_min=" << t_min << " ns, t_src=[";
-          for (int s = 0; s < total_num_device; s++) {
-              std::cout << "G" << s << ":" << t_src[s] << (s == total_num_device - 1 ? "" : ", ");
-          }
-          std::cout << "]" << std::endl;
-      }
-
-      int cycles = 0;
-      int total_injected = 0;
-      int total_received = 0;
-      std::vector<int> first_tx_inj(total_num_device, -1);
-      std::vector<int> max_relative_tx_inj(total_num_device, -1);
-      std::vector<int> first_rx_arrival(total_num_device, -1);
-      std::vector<int> max_relative_rx_atime(total_num_device, -1);
-      std::vector<int> max_relative_tx_retire(total_num_device, -1);
-
-      BookSimPacketInfo pkt_info;
-      while (total_received < total_packets_to_inject || total_injected < total_packets_to_inject) {
-          auto it = packets_by_cycle.find(cycles);
-          if (it != packets_by_cycle.end()) {
-              for (const auto& pkt : it->second) {
-                  BookSim_InjectPacket(pkt.src, pkt.dst, pkt.flits);
-                  total_injected++;
-                  if (first_tx_inj[pkt.src] < 0) {
-                      first_tx_inj[pkt.src] = cycles;
-                  }
-                  if (cycles > max_relative_tx_inj[pkt.src]) {
-                      max_relative_tx_inj[pkt.src] = cycles;
-                  }
-              }
-          }
-
-          BookSim_AdvanceCycle();
-          cycles++;
-
-          while (BookSim_CheckReceived(pkt_info)) {
-              total_received++;
-              int rel_atime = cycles;
-              if (first_rx_arrival[pkt_info.dst] < 0) {
-                  first_rx_arrival[pkt_info.dst] = rel_atime;
-              }
-              if (rel_atime > max_relative_rx_atime[pkt_info.dst]) {
-                  max_relative_rx_atime[pkt_info.dst] = rel_atime;
-              }
-              if (rel_atime > max_relative_tx_retire[pkt_info.src]) {
-                  max_relative_tx_retire[pkt_info.src] = rel_atime;
-              }
-          }
-
-          if (cycles > 10000000) {
-              std::cerr << "[WARNING] BookSim2 Gather exceeded 10M cycles. Breaking." << std::endl;
-              break;
-          }
-      }
-
-      double op_latency_ns = cycles * 1.0;
-      BookSimCoSimManager::cached_latency[layer_name] = op_latency_ns;
-
-      double op_end_ns = t_min + op_latency_ns;
-      BookSim_FinishOperation(op_end_ns);
-
-      // Calcular para cada GPU: primer ciclo activo, ultimo ciclo activo, pre_stall y active_comm
-      for (int d = 0; d < total_num_device; d++) {
-          int first_active = delta_t[d];
-          if (first_tx_inj[d] >= 0 && first_rx_arrival[d] >= 0) {
-              first_active = std::min(first_tx_inj[d], first_rx_arrival[d]);
-          } else if (first_tx_inj[d] >= 0) {
-              first_active = first_tx_inj[d];
-          } else if (first_rx_arrival[d] >= 0) {
-              first_active = first_rx_arrival[d];
-          }
-
-          int last_active = delta_t[d];
-          if (max_relative_rx_atime[d] > last_active) last_active = max_relative_rx_atime[d];
-          if (max_relative_tx_inj[d] > last_active) last_active = max_relative_tx_inj[d];
-          if (max_relative_tx_retire[d] > last_active) last_active = max_relative_tx_retire[d];
-
-          if (last_active < first_active) {
-              last_active = first_active;
-          }
-
-          double pre_stall_ns = 0.0;
-          if (first_active > delta_t[d]) {
-              pre_stall_ns = (double)(first_active - delta_t[d]);
-          }
-          double active_comm_ns = (double)(last_active - first_active);
-          if (active_comm_ns < 0.0) active_comm_ns = 0.0;
-          double total_lat_ns = pre_stall_ns + active_comm_ns;
-
-          BookSimCoSimManager::cached_latency_per_gpu[layer_name][d] = total_lat_ns;
-          BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][d] = pre_stall_ns;
-          BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][d] = active_comm_ns;
-      }
+      run_moe_booksim_simulation(
+          "Gather", BookSimCoSimManager::gather_op_counter, layer_name,
+          t_min, total_num_device, t_src, delta_t, packets_by_cycle,
+          total_packets_to_inject, proto, true);
   }
 
-  // Cada GPU lee su latencia individualizada
-  int my_rank = device->device_total_rank;
-  double pre_stall_ns = BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][my_rank];
-  double active_comm_ns = BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][my_rank];
-  network_latency_ns = pre_stall_ns + active_comm_ns;
-
-  if (input->parallel_execution && !device->config.communication_hiding) {
-    if (input->isPerformHigh()) {
-      device->status.high_time += network_latency_ns;
-    } else {
-      device->status.low_time += network_latency_ns;
-    }
-  }
-
-  time_ns curr_time = device->status.device_time;
-
-  // 1. Registrar NETWORK_STALL pre-colectivo si la GPU esperó a sus interlocutores
-  if (pre_stall_ns > 0.0) {
-    time_ns stall_end = curr_time + pre_stall_ns;
-    std::string stall_details = "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(pre_stall_ns);
-    device->log_tfm_event(curr_time, stall_end, "NETWORK_STALL", stall_details);
-    curr_time = stall_end;
-  }
-
-  // 2. Registrar colectiva activa (moe_gather)
-  if (active_comm_ns > 0.0) {
-    time_ns comm_end = curr_time + active_comm_ns;
-    std::string comm_details = "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(active_comm_ns);
-    device->log_tfm_event(curr_time, comm_end, layer_name, comm_details);
-    curr_time = comm_end;
-  }
-
-  device->status.device_time = curr_time;
-
-  BookSimCoSimManager::calls_per_module[layer_name]++;
-  if (BookSimCoSimManager::calls_per_module[layer_name] == total_num_device) {
-      BookSimCoSimManager::calls_per_module[layer_name] = 0;
-      BookSimCoSimManager::cached_latency.erase(layer_name);
-      BookSimCoSimManager::cached_latency_per_gpu.erase(layer_name);
-      BookSimCoSimManager::cached_pre_stall_per_gpu.erase(layer_name);
-      BookSimCoSimManager::cached_active_comm_per_gpu.erase(layer_name);
-      BookSimCoSimManager::total_injected = 0;
-      BookSimCoSimManager::total_received = 0;
-  }
+  commit_gpu_comm_trace(device, input, layer_name, total_num_device);
   // --- FIN CÓDIGO TFM ---
 
   return input_vec;

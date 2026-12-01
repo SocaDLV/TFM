@@ -24,6 +24,8 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=32, help="Max batch size for continuous batching")
     parser.add_argument("--tensor_degree", "--tp", type=int, default=1, help="Grado de paralelismo de tensores no-experto (Atención TP, por defecto: 1)")
     parser.add_argument("--skewness", "--skew", type=float, default=0.0, help="Factor de desbalanceo de enrutamiento MoE (0.0=uniforme, >0=distribución Zipfiana)")
+    parser.add_argument("--gpu_gen", type=str, default="B100", choices=["B100", "H100", "B200", "A100"], help="Arquitectura GPU objetivo (B100, H100, B200, A100)")
+    parser.add_argument("--comm_protocol", type=str, default="two_sided_nccl", choices=["two_sided_nccl", "one_sided_deepep"], help="Protocolo de comunicación MoE (two_sided_nccl o one_sided_deepep)")
     
     # Opciones de Simulación
     parser.add_argument("--parallel", action="store_true", help="Enable parallel_execution (xPU + PIM overlapping)")
@@ -84,13 +86,16 @@ def generate_configs(args, output_dir, total_devices):
     parallel_str = "on" if args.parallel else "off"
     gantt_str = "on" if args.gantt else "off"
 
+    nvlink_gen = 4 if args.gpu_gen in ("H100", "A100") else 5
+
     # Plantilla YAML inyectando las nuevas variables de carga de trabajo
     yaml_content = f"""model:
   model_name: {args.model}
 
 system:
-  gpu_gen: B100
-  nvlink_gen: 5
+  gpu_gen: {args.gpu_gen}
+  comm_protocol: {args.comm_protocol}
+  nvlink_gen: {nvlink_gen}
   infiniband_gen: 800
   num_node: 1
   num_device: {total_devices}
@@ -178,6 +183,12 @@ def main():
         print(f"   El número total de dispositivos ({total_devices}) debe ser múltiplo de tensor_degree ({args.tensor_degree}).")
         sys.exit(1)
 
+    if args.gpu_gen == "A100" and args.comm_protocol == "one_sided_deepep":
+        print("⚠️ ADVERTENCIA HARDWARE (NVIDIA A100):")
+        print("   Ampere SM80 (NVLink 3.0) no soporta memoria simétrica TMA/IBGDA de DeepEP.")
+        print("   Forzando protocolo compatible: two_sided_nccl.")
+        args.comm_protocol = "two_sided_nccl"
+
     if total_devices > 256:
         print("⚠️ ADVERTENCIA DE LÍMITE FÍSICO:")
         print(f"   Estás intentando simular {total_devices} GPUs. BookSim2 escalará cuadráticamente.")
@@ -218,7 +229,8 @@ def main():
     log_file_path = os.path.join(output_dir, "sim_output.txt")
     
     print(f"\n🚀 Iniciando Co-Simulación...")
-    print(f"🖥️ Red: {dims_str} {args.topology.upper()} | VCs: {args.vcs} | Enrutamiento: {args.routing}")
+    print(f"🖥️ Hardware: {args.gpu_gen} | Protocolo MoE: {args.comm_protocol}")
+    print(f"🌐 Red: {dims_str} {args.topology.upper()} | VCs: {args.vcs} | Enrutamiento: {args.routing}")
     print(f"🧩 Paralelismo: Tensor Parallelism (TP) = {args.tensor_degree} | Expert TP = 1")
     skew_desc = f"{args.skewness} (Zipfian Distribution)" if args.skewness > 0.0 else "0.0 (Uniform Distribution)"
     print(f"⚖️ Desbalanceo MoE: Skewness = {skew_desc}")

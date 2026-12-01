@@ -2,8 +2,9 @@ model:
   model_name: mixtral
 
 system:
-  gpu_gen: B100
-  nvlink_gen: 5
+  gpu_gen: A100
+  comm_protocol: two_sided_nccl
+  nvlink_gen: 4
   infiniband_gen: 800
   num_node: 1
   num_device: 8
@@ -44,5 +45,5 @@ simulation:
 log:
   print_log: on
   export_gantt: off
-  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_bs32_20261126_002658/
-  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_bs32_20261126_002658/gantt/
+  output_directory: build/results/mixtral_8dev_torus_bs32_20261201_211731/
+  gantt_directory: build/results/mixtral_8dev_torus_bs32_20261201_211731/gantt/

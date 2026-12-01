@@ -722,6 +722,7 @@ def get_simulation_summary(folder_path, iteration="last"):
         "tensor_degree": 1,
         "skewness": 0.0,
         "gpu_gen": "B100",
+        "comm_protocol": "two_sided_nccl",
         "data_mode": "synthesis",
         "label": "",
         "saved_at": None
@@ -746,6 +747,9 @@ def get_simulation_summary(folder_path, iteration="last"):
                         metadata["model"] = line.split(":", 1)[1].strip()
                     elif line.startswith("gpu_gen:"):
                         metadata["gpu_gen"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("comm_protocol:"):
+                        raw_cp = line.split(":", 1)[1].strip().lower()
+                        metadata["comm_protocol"] = "one_sided_deepep" if raw_cp in ("one_sided_deepep", "deepep") else "two_sided_nccl"
                     elif line.startswith("num_device:"):
                         metadata["num_gpus"] = int(line.split(":", 1)[1].strip())
                     elif line.startswith("none_expert_tensor_degree:"):
@@ -2267,6 +2271,8 @@ def get_topology_traffic_data(folder_path=None, iteration="last", op_filter="all
             "tensor_degree": preview_params.get("tensor_degree", 1),
             "vcs": preview_params.get("vcs", 4),
             "routing": preview_params.get("routing", "dim_order"),
+            "gpu_gen": preview_params.get("gpu_gen", "B100"),
+            "comm_protocol": preview_params.get("comm_protocol", "two_sided_nccl"),
             "num_iterations": 1,
             "active_iteration": str(iteration),
             "active_op_filter": str(op_filter),
@@ -2618,6 +2624,8 @@ def get_topology_traffic_data(folder_path=None, iteration="last", op_filter="all
         "tensor_degree": meta.get("tensor_degree", 1),
         "vcs": meta.get("vcs", 4),
         "routing": meta.get("routing", "dim_order"),
+        "gpu_gen": meta.get("gpu_gen", "B100"),
+        "comm_protocol": meta.get("comm_protocol", "two_sided_nccl"),
         "num_iterations": num_iters,
         "active_iteration": str(iteration),
         "active_op_filter": str(op_filter),

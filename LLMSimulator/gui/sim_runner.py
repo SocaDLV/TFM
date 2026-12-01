@@ -157,6 +157,17 @@ class SimulationRunner:
                 f"LLMSimulator no soporta particionar expertos entre más de 8 GPUs ({total_devices} solicitadas)."
             )
 
+        gpu_gen = str(params.get("gpu_gen", "B100")).strip()
+        raw_proto = str(params.get("comm_protocol", "two_sided_nccl")).strip().lower()
+        comm_protocol = "one_sided_deepep" if raw_proto in ("one_sided_deepep", "deepep") else "two_sided_nccl"
+
+        # Guardrail 5: DeepEP requires Hopper/Blackwell symmetric memory (incompatible with Ampere A100)
+        if gpu_gen == "A100" and comm_protocol == "one_sided_deepep":
+            raise ValueError(
+                "Incompatibilidad Hardware: NVIDIA A100 (Ampere SM80, NVLink 3.0) no soporta "
+                "memoria simétrica TMA/IBGDA de One-Sided DeepEP. Usa Two-Sided NCCL."
+            )
+
         return {
             "model": model,
             "net_dims": net_dims,
@@ -170,7 +181,8 @@ class SimulationRunner:
             "iter": int(params.get("iter", 2)),
             "tensor_degree": tensor_degree,
             "skewness": float(params.get("skewness", 0.0)),
-            "gpu_gen": str(params.get("gpu_gen", "B100")).strip(),
+            "gpu_gen": gpu_gen,
+            "comm_protocol": comm_protocol,
             "data_mode": str(params.get("data_mode", "synthesis")).strip(),
             "parallel": bool(params.get("parallel", False)),
             "gantt": bool(params.get("gantt", False)),
@@ -294,13 +306,15 @@ class SimulationRunner:
 
         parallel_str = "on" if params["parallel"] else "off"
         gantt_str = "on" if params["gantt"] else "off"
+        nvlink_gen = 4 if params["gpu_gen"] in ("H100", "A100") else 5
 
         yaml_content = f"""model:
   model_name: {params["model"]}
 
 system:
   gpu_gen: {params["gpu_gen"]}
-  nvlink_gen: 5
+  comm_protocol: {params["comm_protocol"]}
+  nvlink_gen: {nvlink_gen}
   infiniband_gen: 800
   num_node: 1
   num_device: {total_devices}
@@ -402,6 +416,7 @@ log:
                 f"--batch_size {params['batch_size']} --input_len {params['input_len']} "
                 f"--output_len {params['output_len']} --iter {params['iter']} "
                 f"--tensor_degree {params['tensor_degree']} --skewness {params['skewness']} "
+                f"--gpu_gen {params['gpu_gen']} --comm_protocol {params['comm_protocol']} "
                 f"--data_mode {params['data_mode']}"
             )
             with open(staging_dir / "command.txt", "w", encoding="utf-8") as cf:
@@ -416,8 +431,11 @@ log:
 
             # 4. Iniciar subproceso
             with self.lock:
-                self.log_lines.append(f"🚀 Iniciando Co-Simulación en Staging: {folder_name}")
-                self.log_lines.append(f"🖥️ Red: {dims_str} {params['topology'].upper()} | VCs: {params['vcs']} | Enrutamiento: {params['routing']}")
+                self.log_lines.append(f"Iniciando Co-Simulación en Staging: {folder_name}")
+                self.log_lines.append(
+                    f"Hardware: {params['gpu_gen']} | Protocolo MoE: {params['comm_protocol']} | "
+                    f"Red: {dims_str} {params['topology'].upper()} (VCs={params['vcs']}, {params['routing']})"
+                )
                 self.log_lines.append(f"🧩 Paralelismo: Tensor Parallelism (TP) = {params['tensor_degree']} | Expert TP = 1")
                 skew_desc = f"{params['skewness']} (Distribución Zipfiana)" if params['skewness'] > 0.0 else "0.0 (Uniforme)"
                 self.log_lines.append(f"⚖️ Desbalanceo MoE: Skewness = {skew_desc}")
