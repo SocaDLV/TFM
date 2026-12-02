@@ -88,6 +88,9 @@ void run_moe_booksim_simulation(
       std::cout << "G" << s << ":" << t_src[s] << (s == total_num_device - 1 ? "" : ", ");
     }
     std::cout << "]" << std::endl;
+  } else {
+    std::cout << "[COSIM_PROGRESS] " << op_label << " #" << op_counter
+              << " (" << layer_name << ") t_min=" << t_min << " ns" << std::endl;
   }
 
   int cycles = 0;
@@ -250,6 +253,13 @@ void commit_gpu_comm_trace(
 
 namespace llm_system {
 
+void notify_booksim_new_iteration() {
+  BookSimCoSimManager::scatter_op_counter = 0;
+  BookSimCoSimManager::gather_op_counter = 0;
+  BookSimCoSimManager::allreduce_op_counter = 0;
+  BookSimCoSimManager::last_device_time = -1.0;
+}
+
 AllReduce::AllReduce(std::string& prefix, std::string& name,
                      std::vector<int> device_list, Device::Ptr device)
     : Module(prefix, name, device, device_list, true, true) { 
@@ -296,12 +306,15 @@ Tensor::Ptr AllReduce::forward(const Tensor::Ptr input,
     }
     if (t_min < 0.0) t_min = 0.0;
 
-    if (BookSimCoSimManager::last_device_time >= 0 && t_min < BookSimCoSimManager::last_device_time) {
+    if (BookSimCoSimManager::last_device_time > 10000.0 &&
+        t_min < BookSimCoSimManager::last_device_time * 0.1) {
       BookSimCoSimManager::scatter_op_counter = 0;
       BookSimCoSimManager::gather_op_counter = 0;
       BookSimCoSimManager::allreduce_op_counter = 0;
+      BookSimCoSimManager::last_device_time = t_min;
+    } else if (t_min > BookSimCoSimManager::last_device_time) {
+      BookSimCoSimManager::last_device_time = t_min;
     }
-    BookSimCoSimManager::last_device_time = t_min;
     BookSimCoSimManager::allreduce_op_counter++;
 
     // 2. Calcular desfases de inyección delta_t[d] en ciclos NoC (1 ciclo = 1 ns)
@@ -351,6 +364,9 @@ Tensor::Ptr AllReduce::forward(const Tensor::Ptr input,
         std::cout << "G" << d << ":" << t_src[d] << (s == device_list.size() - 1 ? "" : ", ");
       }
       std::cout << "]" << std::endl;
+    } else {
+      std::cout << "[COSIM_PROGRESS] AllReduce #" << BookSimCoSimManager::allreduce_op_counter
+                << " (" << op_key << ") t_min=" << t_min << " ns" << std::endl;
     }
 
     // 3. Simulación de red ciclo a ciclo en BookSim2
@@ -524,12 +540,15 @@ Tensor::Ptr MoEScatter::forward(const Tensor::Ptr input,
       }
       if (t_min < 0.0) t_min = 0.0;
 
-      if (BookSimCoSimManager::last_device_time >= 0 && t_min < BookSimCoSimManager::last_device_time) {
+      if (BookSimCoSimManager::last_device_time > 10000.0 &&
+          t_min < BookSimCoSimManager::last_device_time * 0.1) {
           BookSimCoSimManager::scatter_op_counter = 0;
           BookSimCoSimManager::gather_op_counter = 0;
           BookSimCoSimManager::allreduce_op_counter = 0;
+          BookSimCoSimManager::last_device_time = t_min;
+      } else if (t_min > BookSimCoSimManager::last_device_time) {
+          BookSimCoSimManager::last_device_time = t_min;
       }
-      BookSimCoSimManager::last_device_time = t_min;
       BookSimCoSimManager::scatter_op_counter++;
 
       // 2. Calcular desfases de inyección delta_t[src] en ciclos (1 ciclo = 1 ns)
@@ -559,8 +578,8 @@ Tensor::Ptr MoEScatter::forward(const Tensor::Ptr input,
 
           for (int dst = 0; dst < total_num_device; dst++) {
               if (set_tp_devices.count(dst) == 0 && src != dst) {
-                  int expert_id_offset = device->model_config.num_routed_expert / total_num_device * (dst / e_tp_dg) * e_tp_dg;
-                  int num_expert_per_device = device->model_config.num_routed_expert / total_num_device * e_tp_dg;
+                  int num_expert_per_device = (device->model_config.num_routed_expert * e_tp_dg) / total_num_device;
+                  int expert_id_offset = num_expert_per_device * (dst / e_tp_dg);
                   
                   int tokens_to_dst = 0;
                   for (int e_id = expert_id_offset; e_id < expert_id_offset + num_expert_per_device; e_id++) {
@@ -638,12 +657,15 @@ TensorVec MoEGather::forward(const TensorVec input_vec,
       }
       if (t_min < 0.0) t_min = 0.0;
 
-      if (BookSimCoSimManager::last_device_time >= 0 && t_min < BookSimCoSimManager::last_device_time) {
+      if (BookSimCoSimManager::last_device_time > 10000.0 &&
+          t_min < BookSimCoSimManager::last_device_time * 0.1) {
           BookSimCoSimManager::scatter_op_counter = 0;
           BookSimCoSimManager::gather_op_counter = 0;
           BookSimCoSimManager::allreduce_op_counter = 0;
+          BookSimCoSimManager::last_device_time = t_min;
+      } else if (t_min > BookSimCoSimManager::last_device_time) {
+          BookSimCoSimManager::last_device_time = t_min;
       }
-      BookSimCoSimManager::last_device_time = t_min;
       BookSimCoSimManager::gather_op_counter++;
 
       // 2. Calcular desfases de inyección delta_t[src] en ciclos (1 ciclo = 1 ns)
@@ -673,8 +695,8 @@ TensorVec MoEGather::forward(const TensorVec input_vec,
 
           for (int src = 0; src < total_num_device; src++) {
               if (set_e_tp_devices.count(src) == 0 && src != dst) { 
-                  int expert_id_offset = device->model_config.num_routed_expert / total_num_device * (src / e_tp_dg) * e_tp_dg;
-                  int num_expert_per_device = device->model_config.num_routed_expert / total_num_device * e_tp_dg;
+                  int num_expert_per_device = (device->model_config.num_routed_expert * e_tp_dg) / total_num_device;
+                  int expert_id_offset = num_expert_per_device * (src / e_tp_dg);
 
                   int tokens_from_src = 0;
                   for (int e_id = expert_id_offset; e_id < expert_id_offset + num_expert_per_device; e_id++) {

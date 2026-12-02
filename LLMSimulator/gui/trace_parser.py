@@ -21,6 +21,7 @@ from pathlib import Path
 
 
 SAFE_MAX_PACKETS = 2500
+SAFE_MAX_MESSAGES = 1500
 
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS = {}
@@ -41,6 +42,7 @@ _CLUSTER_INFO_CACHE_MAX = 8
 _RESULT_CACHE_LOCK = threading.Lock()
 _SUMMARY_CACHE = OrderedDict()   # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
 _CHRONO_CACHE = OrderedDict()    # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
+_MSG_CACHE = OrderedDict()       # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
 _RESULT_CACHE_MAX = 2
 
 _HEAVY_DF_OP_LOCK = threading.Lock()
@@ -96,8 +98,9 @@ def invalidate_simulation_cache(folder_path=None):
         if target_prefix is None:
             _SUMMARY_CACHE.clear()
             _CHRONO_CACHE.clear()
+            _MSG_CACHE.clear()
         else:
-            for cache_d in (_SUMMARY_CACHE, _CHRONO_CACHE):
+            for cache_d in (_SUMMARY_CACHE, _CHRONO_CACHE, _MSG_CACHE):
                 for k in [k for k in cache_d if k[0] == target_prefix]:
                     del cache_d[k]
 
@@ -142,6 +145,67 @@ def split_dataframe_by_drops(df, col_name, drop_threshold=-1.0):
     if len(bounds) == 1 and bounds[0] == (0, len(df)):
         return [df]
     return [df.iloc[s:e] for (s, e) in bounds]
+
+
+def _compute_csv_iteration_bounds(df, folder_path):
+    """
+    Aligns packet_tracking_debug.csv segments strictly to real cluster iterations
+    from TFM_device_*.trc (get_cluster_iteration_info). Prevents TP > 1 multi-group
+    AllReduce Op_Start_NS jitter from shattering one iteration into pseudo-iterations.
+    """
+    n = len(df)
+    if n == 0:
+        return []
+    if n == 1 or "Op_Start_NS" not in df.columns:
+        return [(0, n)]
+
+    folder = Path(folder_path).resolve()
+    has_trc = bool(glob.glob(str(folder / "*device_*.trc")))
+    if not has_trc:
+        return _compute_drop_bounds(df, "Op_Start_NS", -100.0)
+
+    num_iters, durations, _ = get_cluster_iteration_info(folder)
+    if num_iters <= 1:
+        return [(0, n)]
+
+    vals = df["Op_Start_NS"].to_numpy(dtype=np.float64, copy=False)
+    cand_pos = np.flatnonzero(np.diff(vals) < -100.0) + 1
+    if len(cand_pos) == 0:
+        return [(0, n)]
+
+    cuts = [0]
+    seg_max = float(vals[0])
+    seg_first = float(vals[0])
+    prev_idx = 0
+    iter_idx = 0
+
+    for c_raw in cand_pos:
+        c = int(c_raw)
+        if c > prev_idx:
+            seg_max = max(seg_max, float(vals[prev_idx:c].max()))
+        exp_dur = durations[iter_idx] if iter_idx < len(durations) else durations[-1]
+        exp_dur = max(1.0, float(exp_dur))
+        drop_mag = seg_max - float(vals[c])
+
+        is_real_reset = (
+            seg_max >= 0.45 * exp_dur
+            and float(vals[c]) <= max(0.35 * seg_max, seg_first * 3.0 + 50.0)
+            and drop_mag >= 0.40 * exp_dur
+        )
+        if is_real_reset:
+            cuts.append(c)
+            iter_idx += 1
+            seg_max = float(vals[c])
+            seg_first = float(vals[c])
+            prev_idx = c
+            if len(cuts) >= num_iters:
+                break
+        else:
+            prev_idx = c
+
+    cuts.append(n)
+    bounds = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+    return bounds if bounds else [(0, n)]
 
 
 def _load_trc_cached(trc_path):
@@ -411,7 +475,7 @@ def load_packet_csv_cached(folder_path):
             if lat_col is not None:
                 df["Receive_Cycle"] = df["Creation_Cycle"] + df[lat_col]
 
-        seg_bounds = _compute_drop_bounds(df, "Op_Start_NS", -100.0)
+        seg_bounds = _compute_csv_iteration_bounds(df, folder)
         mem_bytes = int(df.memory_usage(deep=True).sum())
 
         with _CSV_CACHE_LOCK:
@@ -698,11 +762,14 @@ def get_simulation_summary(folder_path, iteration="last"):
     local_trc = sorted(glob.glob(str(folder / "*device_*.trc")))
     gpu_count = len(local_trc) if local_trc else 8
 
-    # Heurística de dimensiones de red
+    # Heurística de dimensiones de red (3D primero para no truncar 2x2x2dev a 2x2)
     net_dims = str(gpu_count)
-    m_dim = re.search(r"(\d+)x(\d+)dev", folder.name)
-    if m_dim:
-        net_dims = f"{m_dim.group(1)} {m_dim.group(2)}"
+    m_dim3 = re.search(r"(\d+)x(\d+)x(\d+)dev", folder.name)
+    m_dim2 = re.search(r"(\d+)x(\d+)dev", folder.name)
+    if m_dim3:
+        net_dims = f"{m_dim3.group(1)} {m_dim3.group(2)} {m_dim3.group(3)}"
+    elif m_dim2:
+        net_dims = f"{m_dim2.group(1)} {m_dim2.group(2)}"
         default_topo = "mesh"
     elif re.search(r"(\d+)dev", folder.name):
         net_dims = re.search(r"(\d+)dev", folder.name).group(1)
@@ -798,12 +865,11 @@ def get_simulation_summary(folder_path, iteration="last"):
             if "mesh_4x2" in net_file or "4x2" in folder.name:
                 metadata["topology"] = "mesh"
                 metadata["net_dims"] = "4 2"
-            elif k_val and n_val and k_val == "2" and n_val == "2":
-                metadata["topology"] = "mesh"
-                metadata["net_dims"] = "2 2"
-            elif k_val and n_val and k_val == "4" and n_val == "4":
-                metadata["topology"] = "mesh"
-                metadata["net_dims"] = "4 4"
+            elif k_val and n_val and k_val.isdigit() and n_val.isdigit():
+                n_int = int(n_val)
+                metadata["net_dims"] = " ".join([k_val] * n_int)
+                if k_val == "2" and n_val == "2" and metadata.get("topology") not in ("torus", "ring"):
+                    metadata["topology"] = "mesh"
         except Exception:
             pass
 
@@ -1875,6 +1941,8 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
         op_types = [str(x) for x in sub["Op_Type"].tolist()] if "Op_Type" in sub.columns else ["Scatter"] * len(sub)
         op_idxs = [int(x) if pd.notna(x) else 1 for x in sub["Op_Idx"].tolist()] if "Op_Idx" in sub.columns else [1] * len(sub)
         flits_l = sub["Num_Flits"].to_numpy(dtype=np.int64).tolist() if "Num_Flits" in sub.columns else [9] * len(sub)
+        size_b_l = sub["Size_Bytes"].to_numpy(dtype=np.int64).tolist() if "Size_Bytes" in sub.columns else [f * 32 for f in flits_l]
+        op_start_l = sel_op_start.tolist()
 
         if "Queueing_Delay" in sub.columns:
             q_delays = sub["Queueing_Delay"].to_numpy(dtype=np.float64).tolist()
@@ -1892,8 +1960,8 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
             tot_lats = (sel_end - sel_start).tolist()
 
         packets = []
-        for pid, src, dst, op_t, op_i, flits, q_d, net_l, tot_l, p_s, p_i, p_e in zip(
-            pids, srcs, dsts, op_types, op_idxs, flits_l, q_delays, net_lats, tot_lats,
+        for pid, src, dst, op_t, op_i, flits, sz_b, op_s, q_d, net_l, tot_l, p_s, p_i, p_e in zip(
+            pids, srcs, dsts, op_types, op_idxs, flits_l, size_b_l, op_start_l, q_delays, net_lats, tot_lats,
             sel_start.tolist(), sel_inject.tolist(), sel_end.tolist()
         ):
             packets.append({
@@ -1903,6 +1971,8 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
                 "op_type": op_t,
                 "op_idx": op_i,
                 "flits": flits,
+                "size_bytes": sz_b,
+                "op_start_ns": round(op_s, 1),
                 "queue_delay_cycles": round(q_d, 1),
                 "flight_cycles": round(net_l, 1),
                 "total_latency_cycles": round(tot_l, 1),
@@ -1939,6 +2009,440 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
         }
 
 
+def _merge_flight_intervals_rounded(inj_vals, rx_vals, msg_start_r, msg_end_r):
+    """
+    Computes the mathematical union U_flight = Union_p [Inject_NS_p, Receive_NS_p]
+    of active in-flight intervals for all packets in a logical message.
+    Returns strictly sorted disjoint intervals [[s, e], ...] clamped to [msg_start_r, msg_end_r].
+    """
+    pairs = []
+    for a, b in zip(inj_vals, rx_vals):
+        ra = round(float(a), 1)
+        rb = round(float(b), 1)
+        if ra < msg_start_r:
+            ra = msg_start_r
+        if rb > msg_end_r:
+            rb = msg_end_r
+        if rb < ra:
+            rb = ra
+        pairs.append((ra, rb))
+
+    if not pairs:
+        return []
+    pairs.sort()
+
+    merged = [[pairs[0][0], pairs[0][1]]]
+    for s, e in pairs[1:]:
+        if s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def _build_trc_layer_lookup(folder, iteration, offsets):
+    """
+    Loads collective blocks from GPU 0's .trc trace to map (op_category, op_start_ns)
+    to the exact Transformer layer number when available.
+    """
+    trc_files = sorted(glob.glob(str(folder / "*device_*.trc")))
+    if not trc_files:
+        return {}
+    try:
+        blocks = parse_single_trc(trc_files[0], iteration=iteration, iteration_offsets=offsets)
+        by_cat = {"scatter": [], "gather": [], "all_reduce": []}
+        for b in blocks:
+            cat = b.get("category")
+            if cat in by_cat:
+                by_cat[cat].append((float(b["start_ns"]), float(b["end_ns"]), b.get("layer", "")))
+        for cat in by_cat:
+            by_cat[cat].sort(key=lambda x: x[0])
+        return by_cat
+    except Exception:
+        return {}
+
+
+def _resolve_op_layer_tag(trc_by_cat, op_type_str, op_start_ns):
+    """Finds the best matching Transformer layer string (e.g. 'Layer 16') for an op."""
+    s = op_type_str.lower()
+    if "scatter" in s:
+        cat = "scatter"
+    elif "gather" in s:
+        cat = "gather"
+    elif "allreduce" in s or "all_reduce" in s:
+        cat = "all_reduce"
+    else:
+        return None
+
+    cands = trc_by_cat.get(cat)
+    if not cands:
+        return None
+
+    best_layer = None
+    best_dist = float("inf")
+    for st_ns, en_ns, layer_lbl in cands:
+        if not layer_lbl:
+            continue
+        if st_ns - 250.0 <= op_start_ns <= en_ns + 250.0:
+            dist = 0.0
+        else:
+            dist = abs(op_start_ns - st_ns)
+        if dist < best_dist:
+            best_dist = dist
+            best_layer = layer_lbl
+
+    if best_layer:
+        layer_s = str(best_layer).strip()
+        num = layer_s[1:] if layer_s.startswith("L") else layer_s
+        return f"Layer {num}" if num.isdigit() else layer_s
+    return best_layer
+
+
+def _format_op_human_name(op_type_str):
+    s = op_type_str.lower()
+    if "scatter" in s:
+        return "MoE Scatter"
+    if "gather" in s:
+        return "MoE Gather"
+    if "allreduce" in s or "all_reduce" in s:
+        return "AllReduce"
+    return op_type_str
+
+
+def _get_or_build_logical_messages(folder_path, iteration="last"):
+    """
+    Reconstructs 100% of complete logical NIC messages from the unsampled CSV
+    grouped by (iter_idx, Op_Type, Op_Start_NS, Source, Dest) and caches per (folder, iteration).
+    """
+    folder = Path(folder_path).resolve()
+    csv_path = folder / "packet_tracking_debug.csv"
+    if not csv_path.exists():
+        return {"has_data": False, "num_iterations": 1, "total_packets_in_iter": 0, "messages": [], "min_ns": 0.0, "max_ns": 1.0}
+
+    cache_key = (str(folder), str(iteration))
+    sig = _get_folder_sig(folder)
+    if sig is not None:
+        with _RESULT_CACHE_LOCK:
+            cached = _MSG_CACHE.get(cache_key)
+            if cached is not None and cached["sig"] == sig:
+                _MSG_CACHE.move_to_end(cache_key)
+                return cached["data"]
+
+    df, seg_bounds = load_packet_csv_cached(folder)
+    if df is None or df.empty or "Creation_Cycle" not in df.columns or not seg_bounds:
+        return {"has_data": False, "num_iterations": 1, "total_packets_in_iter": 0, "messages": [], "min_ns": 0.0, "max_ns": 1.0}
+
+    num_iters, _, offsets = get_cluster_iteration_info(folder)
+    if iteration == "all":
+        slices = [
+            (k + 1, seg_bounds[k], offsets[k] if k < len(offsets) else 0.0)
+            for k in range(len(seg_bounds))
+        ]
+    elif iteration == "last":
+        slices = [(len(seg_bounds), seg_bounds[-1], 0.0)]
+    else:
+        try:
+            idx = max(0, min(int(iteration) - 1, len(seg_bounds) - 1))
+        except ValueError:
+            idx = len(seg_bounds) - 1
+        slices = [(idx + 1, seg_bounds[idx], 0.0)]
+
+    trc_by_cat = _build_trc_layer_lookup(folder, iteration, offsets)
+    all_messages = []
+    total_packets_in_iter = 0
+    layer_cache = {}
+
+    with (_HEAVY_DF_OP_LOCK if len(df) > 1_000_000 else nullcontext()):
+        for iter_idx, (s_b, e_b), off_ns in slices:
+            if e_b <= s_b:
+                continue
+            seg = df.iloc[s_b:e_b]
+            n_rows = len(seg)
+            total_packets_in_iter += n_rows
+
+            cr_raw = seg["Creation_Cycle"].to_numpy(dtype=np.float64, copy=False)
+            inj_raw = seg["Inject_Cycle"].to_numpy(dtype=np.float64, copy=False) if "Inject_Cycle" in seg.columns else cr_raw
+            rx_raw = seg["Receive_Cycle"].to_numpy(dtype=np.float64, copy=False)
+            op_start_col = seg["Op_Start_NS"].to_numpy(dtype=np.float64, copy=False) if "Op_Start_NS" in seg.columns else np.zeros(n_rows, dtype=np.float64)
+
+            is_legacy = cr_raw.min() > 1e7 and "Op_Type" in seg.columns and "Op_Idx" in seg.columns
+            if is_legacy:
+                base_cyc = seg.groupby(["Op_Type", "Op_Idx"], observed=True)["Creation_Cycle"].transform("min").to_numpy(dtype=np.float64)
+            else:
+                base_cyc = 0.0
+
+            creation_ns = op_start_col + (cr_raw - base_cyc) + off_ns
+            inject_ns = op_start_col + (inj_raw - base_cyc) + off_ns
+            receive_ns = op_start_col + (rx_raw - base_cyc) + off_ns
+            op_start_eff = op_start_col + off_ns
+
+            q_cyc = seg["Queueing_Delay"].to_numpy(dtype=np.float64, copy=False) if "Queueing_Delay" in seg.columns else np.maximum(0.0, inject_ns - creation_ns)
+            net_cyc = seg["Network_Latency"].to_numpy(dtype=np.float64, copy=False) if "Network_Latency" in seg.columns else np.maximum(0.0, receive_ns - inject_ns)
+            flits_arr = seg["Num_Flits"].to_numpy(dtype=np.int64, copy=False) if "Num_Flits" in seg.columns else np.full(n_rows, 9, dtype=np.int64)
+            src_arr = seg["Source"].to_numpy(dtype=np.int32, copy=False)
+            dst_arr = seg["Dest"].to_numpy(dtype=np.int32, copy=False)
+            op_idx_arr = seg["Op_Idx"].to_numpy(dtype=np.int32, copy=False) if "Op_Idx" in seg.columns else np.ones(n_rows, dtype=np.int32)
+
+            if "Op_Type" in seg.columns:
+                op_str_series = seg["Op_Type"].astype(str)
+                op_codes, op_uniques = pd.factorize(op_str_series, sort=False)
+                op_codes = op_codes.astype(np.int32, copy=False)
+                op_names = [str(x) for x in op_uniques]
+            else:
+                op_codes = np.zeros(n_rows, dtype=np.int32)
+                op_names = ["Scatter"]
+
+            # Sort contiguously by (Op_Type, Op_Start_NS, Source, Dest) and inject_ns ascending
+            order = np.lexsort((inject_ns, dst_arr, src_arr, op_start_eff, op_codes))
+
+            op_c_s = op_codes[order]
+            op_s_s = op_start_eff[order]
+            src_s = src_arr[order]
+            dst_s = dst_arr[order]
+            op_i_s = op_idx_arr[order]
+            cr_s = creation_ns[order]
+            inj_s = inject_ns[order]
+            rx_s = receive_ns[order]
+            q_s = q_cyc[order]
+            net_s = net_cyc[order]
+            fl_s = flits_arr[order]
+            del order
+
+            if n_rows > 1:
+                change = (
+                    (op_c_s[1:] != op_c_s[:-1])
+                    | (op_s_s[1:] != op_s_s[:-1])
+                    | (src_s[1:] != src_s[:-1])
+                    | (dst_s[1:] != dst_s[:-1])
+                )
+                cut_pts = np.flatnonzero(change) + 1
+                cuts = np.concatenate(([0], cut_pts, [n_rows]))
+            else:
+                cuts = np.array([0, 1], dtype=np.int64)
+
+            for m_k in range(len(cuts) - 1):
+                gs = int(cuts[m_k])
+                ge = int(cuts[m_k + 1])
+                num_pkts = ge - gs
+                op_t = op_names[int(op_c_s[gs])]
+                op_idx = int(op_i_s[gs])
+                op_start_val = float(op_s_s[gs])
+                s_node = int(src_s[gs])
+                d_node = int(dst_s[gs])
+
+                n_flits = int(fl_s[gs:ge].sum())
+                size_b = int(n_flits * 32)
+                m_start = round(float(cr_s[gs:ge].min()), 1)
+                m_inj = round(float(inj_s[gs]), 1)
+                m_end = round(float(rx_s[gs:ge].max()), 1)
+                if m_inj < m_start:
+                    m_inj = m_start
+                if m_inj > m_end:
+                    m_inj = m_end
+
+                flight_ivs = _merge_flight_intervals_rounded(
+                    inj_s[gs:ge].tolist(),
+                    rx_s[gs:ge].tolist(),
+                    m_start,
+                    m_end,
+                )
+                total_span = round(max(0.0, m_end - m_start), 1)
+                active_flight = round(sum(iv[1] - iv[0] for iv in flight_ivs), 1)
+                queue_wait = round(max(0.0, total_span - active_flight), 1)
+
+                lk = (op_t, round(op_start_val, 1))
+                if lk not in layer_cache:
+                    layer_cache[lk] = _resolve_op_layer_tag(trc_by_cat, op_t, op_start_val)
+                layer_est = layer_cache[lk]
+
+                human_op = _format_op_human_name(op_t)
+                op_tag = f"{human_op} #{op_idx}"
+                op_label = f"{layer_est} · {op_tag}" if layer_est else op_tag
+
+                all_messages.append({
+                    "iter_idx": int(iter_idx),
+                    "op_type": op_t,
+                    "op_idx": op_idx,
+                    "op_start_ns": round(op_start_val, 1),
+                    "layer_est": layer_est,
+                    "op_label": op_label,
+                    "src": s_node,
+                    "dst": d_node,
+                    "num_packets": num_pkts,
+                    "num_flits": n_flits,
+                    "size_bytes": size_b,
+                    "msg_start_ns": m_start,
+                    "msg_first_inject_ns": m_inj,
+                    "msg_end_ns": m_end,
+                    "flight_intervals": flight_ivs,
+                    "active_flight_ns": active_flight,
+                    "queue_wait_ns": queue_wait,
+                    "total_span_cycles": total_span,
+                    "avg_queueing_cycles": round(float(q_s[gs:ge].mean()), 1),
+                    "max_queueing_cycles": round(float(q_s[gs:ge].max()), 1),
+                    "avg_network_cycles": round(float(net_s[gs:ge].mean()), 1),
+                    "max_network_cycles": round(float(net_s[gs:ge].max()), 1),
+                })
+
+            del op_c_s, op_s_s, src_s, dst_s, op_i_s, cr_s, inj_s, rx_s, q_s, net_s, fl_s
+
+    all_messages.sort(key=lambda m: (m["iter_idx"], m["msg_start_ns"], m["op_idx"], m["src"], m["dst"]))
+    for seq_id, m in enumerate(all_messages, start=1):
+        m["msg_id"] = seq_id
+
+    min_ns = min((m["msg_start_ns"] for m in all_messages), default=0.0)
+    max_ns = max((m["msg_end_ns"] for m in all_messages), default=1.0)
+
+    built = {
+        "has_data": len(all_messages) > 0,
+        "num_iterations": int(num_iters),
+        "total_packets_in_iter": int(total_packets_in_iter),
+        "messages": all_messages,
+        "min_ns": float(min_ns),
+        "max_ns": float(max_ns),
+    }
+
+    if sig is not None:
+        with _RESULT_CACHE_LOCK:
+            _MSG_CACHE[cache_key] = {"sig": sig, "data": built}
+            _MSG_CACHE.move_to_end(cache_key)
+            while len(_MSG_CACHE) > _RESULT_CACHE_MAX:
+                _MSG_CACHE.popitem(last=False)
+
+    return built
+
+
+def get_message_tracking_data(folder_path, iteration="last", regime="all", max_messages=SAFE_MAX_MESSAGES, offset=0):
+    """
+    Returns complete, unsampled logical NIC messages reconstructed over 100% of
+    the target iteration's CSV rows, supporting regime filtering ('all', 'free',
+    'medium', 'critical', 'sample', 'custom').
+    """
+    built = _get_or_build_logical_messages(folder_path, iteration=iteration)
+    msgs = built["messages"]
+    total_msgs = len(msgs)
+    if total_msgs == 0:
+        return {
+            "has_data": False,
+            "clock_period_ns": 1.0,
+            "num_iterations": built["num_iterations"],
+            "active_iteration": str(iteration),
+            "total_messages": 0,
+            "returned_messages": 0,
+            "total_packets_in_iter": 0,
+            "truncated": False,
+            "offset": 0,
+            "limit": int(max_messages),
+            "regime": str(regime),
+            "min_ns": 0.0,
+            "max_ns": 1.0,
+            "messages": [],
+        }
+
+    reg = str(regime or "all").lower().strip()
+    cap = max(10, min(int(max_messages or SAFE_MAX_MESSAGES), 5000))
+    eff_offset = max(0, min(int(offset or 0), total_msgs - 1))
+
+    if reg == "critical":
+        ordered = sorted(msgs, key=lambda m: (m["queue_wait_ns"], m["total_span_cycles"]), reverse=True)
+        selected = ordered[:cap]
+        selected.sort(key=lambda m: m["msg_id"])
+        truncated = total_msgs > len(selected)
+    elif reg == "medium":
+        spans = sorted(m["total_span_cycles"] for m in msgs)
+        med = spans[len(spans) // 2]
+        by_med = sorted(msgs, key=lambda m: abs(m["total_span_cycles"] - med))
+        selected = by_med[:cap]
+        selected.sort(key=lambda m: m["msg_id"])
+        truncated = total_msgs > len(selected)
+    elif reg == "free":
+        ordered = sorted(msgs, key=lambda m: (m["queue_wait_ns"], m["total_span_cycles"]))
+        selected = ordered[:cap]
+        selected.sort(key=lambda m: m["msg_id"])
+        truncated = total_msgs > len(selected)
+    elif reg == "sample" and total_msgs > cap:
+        step_idx = np.linspace(0, total_msgs - 1, cap, dtype=int)
+        selected = [msgs[i] for i in step_idx]
+        truncated = True
+    else:
+        if reg == "all" and total_msgs > cap and eff_offset == 0:
+            step_idx = np.linspace(0, total_msgs - 1, cap, dtype=int)
+            selected = [msgs[i] for i in step_idx]
+            truncated = True
+        else:
+            selected = msgs[eff_offset : eff_offset + cap]
+            truncated = len(selected) < total_msgs
+
+    s_min = min(m["msg_start_ns"] for m in selected)
+    s_max = max(m["msg_end_ns"] for m in selected)
+
+    return {
+        "has_data": True,
+        "clock_period_ns": 1.0,
+        "num_iterations": built["num_iterations"],
+        "active_iteration": str(iteration),
+        "total_messages": total_msgs,
+        "returned_messages": len(selected),
+        "total_packets_in_iter": built["total_packets_in_iter"],
+        "truncated": bool(truncated),
+        "offset": eff_offset,
+        "limit": cap,
+        "regime": reg,
+        "min_ns": float(s_min),
+        "max_ns": float(s_max),
+        "messages": selected,
+    }
+
+
+def get_messages_in_time_window(folder_path, start_ns, end_ns, iteration="last", safe_max_messages=SAFE_MAX_MESSAGES):
+    """
+    Returns every complete logical message whose [msg_start_ns, msg_end_ns] interval
+    overlaps the visible viewport [start_ns, end_ns], preserving 100% of each message's
+    packet counts and interval union from the full CSV.
+    """
+    built = _get_or_build_logical_messages(folder_path, iteration=iteration)
+    msgs = built["messages"]
+    if not msgs:
+        return {
+            "has_data": False,
+            "num_iterations": built["num_iterations"],
+            "active_iteration": str(iteration),
+            "start_ns": float(start_ns),
+            "end_ns": float(end_ns),
+            "total_in_window": 0,
+            "returned": 0,
+            "truncated": False,
+            "messages": [],
+        }
+
+    s_f = float(start_ns)
+    e_f = float(end_ns)
+    hits = [m for m in msgs if m["msg_end_ns"] >= s_f and m["msg_start_ns"] <= e_f]
+    total_hits = len(hits)
+
+    cap = max(10, min(int(safe_max_messages or SAFE_MAX_MESSAGES), 5000))
+    if total_hits > cap:
+        idx_sample = np.linspace(0, total_hits - 1, cap, dtype=int)
+        returned_msgs = [hits[i] for i in idx_sample]
+        truncated = True
+    else:
+        returned_msgs = hits
+        truncated = False
+
+    return {
+        "has_data": True,
+        "num_iterations": built["num_iterations"],
+        "active_iteration": str(iteration),
+        "start_ns": s_f,
+        "end_ns": e_f,
+        "total_in_window": total_hits,
+        "returned": len(returned_msgs),
+        "truncated": bool(truncated),
+        "messages": returned_msgs,
+    }
+
+
 def infer_topology_links(topology, net_dims, num_gpus):
     """
     Computes physical NoC links (neighbors and wraparound) based on topology and dimensions.
@@ -1969,18 +2473,35 @@ def infer_topology_links(topology, net_dims, num_gpus):
                     node_id = z * (kx * ky) + y * kx + x
                     if node_id >= num_gpus:
                         continue
+                    # X neighbor + wrap-around (torus)
                     if x + 1 < kx:
                         r_id = z * (kx * ky) + y * kx + (x + 1)
                         if r_id < num_gpus:
-                            links.append({"src": node_id, "dst": r_id, "type": "neighbor", "latency": 1})
+                            links.append({"src": node_id, "dst": r_id, "type": "neighbor", "axis": "X", "latency": 1})
+                    elif topo == "torus" and kx >= 2:
+                        wrap_x = z * (kx * ky) + y * kx + 0
+                        if wrap_x < num_gpus:
+                            links.append({"src": node_id, "dst": wrap_x, "type": "wraparound", "axis": "X", "latency": 2})
+
+                    # Y neighbor + wrap-around (torus)
                     if y + 1 < ky:
                         d_id = z * (kx * ky) + (y + 1) * kx + x
                         if d_id < num_gpus:
-                            links.append({"src": node_id, "dst": d_id, "type": "neighbor", "latency": 1})
+                            links.append({"src": node_id, "dst": d_id, "type": "neighbor", "axis": "Y", "latency": 1})
+                    elif topo == "torus" and ky >= 2:
+                        wrap_y = z * (kx * ky) + 0 * kx + x
+                        if wrap_y < num_gpus:
+                            links.append({"src": node_id, "dst": wrap_y, "type": "wraparound", "axis": "Y", "latency": 2})
+
+                    # Z neighbor + wrap-around (torus)
                     if z + 1 < kz:
                         z_id = (z + 1) * (kx * ky) + y * kx + x
                         if z_id < num_gpus:
-                            links.append({"src": node_id, "dst": z_id, "type": "neighbor", "latency": 1})
+                            links.append({"src": node_id, "dst": z_id, "type": "neighbor", "axis": "Z", "latency": 1})
+                    elif topo == "torus" and kz >= 2:
+                        wrap_z = 0 * (kx * ky) + y * kx + x
+                        if wrap_z < num_gpus:
+                            links.append({"src": node_id, "dst": wrap_z, "type": "wraparound", "axis": "Z", "latency": 2})
         return links
 
     # 2. Mesh 2D / Torus 2D

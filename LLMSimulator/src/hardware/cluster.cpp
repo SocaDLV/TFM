@@ -1,10 +1,12 @@
 #include "hardware/cluster.h"
 
 #include <filesystem>
+#include <iostream>
 
 #include "common/assert.h"
 #include "hardware/stat.h"
 #include "module/module_graph.h"
+#include "module/communication.h"
 #include "module/tensor.h"
 #include "module/timeboard.h"
 
@@ -473,6 +475,8 @@ std::vector<Stat> Cluster::runIterationMixed(int iter, std::ofstream &csv) {
       exportToCSV(csv, stat_list);
     }
 
+    std::cout << "[SIM_ITER] " << (i + 1) << "/" << iter << std::endl;
+    notify_booksim_new_iteration();
     auto metadata = scheduler->setMetadata();
     run(metadata);
     time_ns time = get_device(0)->status.device_time;
@@ -545,6 +549,8 @@ std::vector<Stat> Cluster::runIterationSumGenSplit(int iter,
       exportToCSV(csv, stat_list);
     }
 
+    std::cout << "[SIM_ITER] " << (i + 1) << "/" << iter << std::endl;
+    notify_booksim_new_iteration();
     auto metadata = scheduler->setMetadata();
     run(metadata);
     time_ns time = get_device(0)->status.device_time;

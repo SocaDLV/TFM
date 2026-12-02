@@ -11,6 +11,7 @@ import os
 import sys
 import shutil
 import mimetypes
+import traceback
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -22,9 +23,12 @@ from gui.trace_parser import (
     get_chronogram_data,
     get_packet_tracking_data,
     get_packets_in_time_window,
+    get_message_tracking_data,
+    get_messages_in_time_window,
     get_topology_traffic_data,
     invalidate_simulation_cache,
-    SAFE_MAX_PACKETS
+    SAFE_MAX_PACKETS,
+    SAFE_MAX_MESSAGES
 )
 from gui.analysis_gui import list_all_simulations, compare_simulations
 
@@ -271,6 +275,79 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                 self._send_error(500, f"Error al consultar paquetes en ventana temporal: {e}")
             return
 
+        if path == "/api/results/messages":
+            source = query.get("source", ["staging"])[0]
+            folder_name = query.get("folder", [None])[0]
+            iteration = query.get("iteration", ["last"])[0]
+            regime = query.get("regime", ["all"])[0]
+            target_dir = self._resolve_simulation_dir(source, folder_name)
+
+            if not target_dir:
+                self._send_error(404, f"Simulación no encontrada en {source}: {folder_name or '(activa)'}")
+                return
+
+            try:
+                max_messages = int(query.get("max_messages", query.get("limit", [SAFE_MAX_MESSAGES]))[0])
+            except ValueError:
+                max_messages = SAFE_MAX_MESSAGES
+
+            try:
+                offset = int(query.get("offset", [0])[0])
+            except ValueError:
+                offset = 0
+
+            try:
+                msg_data = get_message_tracking_data(
+                    target_dir,
+                    iteration=iteration,
+                    regime=regime,
+                    max_messages=max_messages,
+                    offset=offset,
+                )
+                self._send_json(200, {"success": True, "source": source, "folder": target_dir.name, **msg_data})
+            except Exception as e:
+                self._send_error(500, f"Error al reconstruir mensajes lógicos: {e}")
+            return
+
+        if path == "/api/results/messages_window":
+            source = query.get("source", ["staging"])[0]
+            folder_name = query.get("folder", [None])[0]
+            target_dir = self._resolve_simulation_dir(source, folder_name)
+
+            if not target_dir:
+                self._send_error(404, f"Simulación no encontrada en {source}: {folder_name or '(activa)'}")
+                return
+
+            try:
+                start_ns = float(query.get("start_ns", [0.0])[0])
+            except ValueError:
+                start_ns = 0.0
+
+            try:
+                end_ns = float(query.get("end_ns", [20000.0])[0])
+            except ValueError:
+                end_ns = 20000.0
+
+            iteration = query.get("iteration", ["last"])[0]
+            try:
+                raw_max = int(query.get("max_messages", [SAFE_MAX_MESSAGES])[0])
+            except ValueError:
+                raw_max = SAFE_MAX_MESSAGES
+            safe_cap = SAFE_MAX_MESSAGES if raw_max <= 0 else min(raw_max, 5000)
+
+            try:
+                win_msgs = get_messages_in_time_window(
+                    target_dir,
+                    start_ns=start_ns,
+                    end_ns=end_ns,
+                    iteration=iteration,
+                    safe_max_messages=safe_cap,
+                )
+                self._send_json(200, {"success": True, "source": source, "folder": target_dir.name, **win_msgs})
+            except Exception as e:
+                self._send_error(500, f"Error al consultar mensajes en ventana temporal: {e}")
+            return
+
         # ---------------------------------------------------------------------
         # REST API Routes: Phase 4 (Topology & NoC Architecture Traffic Map)
         # ---------------------------------------------------------------------
@@ -334,6 +411,7 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                 sims = list_all_simulations(self.results_root, self.staging_root)
                 self._send_json(200, {"success": True, "simulations": sims, "total": len(sims)})
             except Exception as e:
+                traceback.print_exc()
                 self._send_error(500, f"Error listando simulaciones: {e}")
             return
 

@@ -241,4 +241,7 @@ src/hardware/CMakeFiles/hardware.dir/cluster.cpp.o: \
  /usr/include/c++/15/bits/stl_heap.h \
  /usr/include/c++/15/pstl/glue_algorithm_defs.h \
  /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/module_graph.h \
- /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/timeboard.h
+ /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/timeboard.h \
+ /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/communication.h \
+ /usr/include/c++/15/unordered_set \
+ /usr/include/c++/15/bits/unordered_set.h

@@ -307,7 +307,7 @@
           </div>
 
           <input id="staging-custom-label" type="text" class="form-control staging-label-input" placeholder="Etiqueta opcional..." />
-          <button id="btn-save-staging" class="btn-success btn-sm" type="button">Guardar</button>
+          <button id="btn-save-staging" class="btn-success btn-sm" type="button">Guardar Simulación</button>
           <button id="btn-discard-staging" class="btn-outline-danger btn-sm" type="button">Descartar</button>
         </div>
       </div>
@@ -412,14 +412,20 @@
               <button id="btn-regime-critical" class="btn-danger btn-sm" type="button">Crítico (Peor Cola)</button>
             </div>
             <div class="toolbar-group limit-selector">
-              <span class="toolbar-label">Paquetes:</span>
+              <span id="packets-limit-label" class="toolbar-label">Paquetes:</span>
               <select id="packets-limit-select" class="form-control select-sm">
                 <option value="50">50</option>
                 <option value="100" selected>100</option>
                 <option value="150">150</option>
                 <option value="250">250</option>
+                <option value="500">500</option>
               </select>
             </div>
+            <label class="msg-toggle-switch" title="Agrupa paquetes de un mismo mensaje lógico (Src → Dst) en una sola barra según la unión de intervalos en vuelo.">
+              <input id="chk-packets-msg-view" type="checkbox" />
+              <span class="msg-toggle-track" aria-hidden="true"></span>
+              <span class="msg-toggle-label">Graficar mensajes</span>
+            </label>
           </div>
           <div class="toolbar-right">
             <span id="packets-page-info" class="window-info-text mono">Mostrando 0 paquetes</span>
@@ -433,7 +439,9 @@
         </div>
 
         <div class="canvas-wrapper">
-          <canvas id="packets-canvas" height="480"></canvas>
+          <div class="packets-scroll-box">
+            <canvas id="packets-canvas" height="480"></canvas>
+          </div>
           <div id="packets-tooltip" class="timeline-tooltip hidden"></div>
         </div>
 
@@ -462,6 +470,11 @@
               <button id="btn-hybrid-zoom-out" class="btn-secondary btn-sm" type="button">Zoom -</button>
               <button id="btn-hybrid-zoom-reset" class="btn-outline btn-sm" type="button">Reset</button>
             </div>
+            <label class="msg-toggle-switch" title="Agrupa los paquetes de cada transferencia lógica (Src → Dst) en una única fila con unión de intervalos activos en vuelo.">
+              <input id="chk-hybrid-msg-view" type="checkbox" />
+              <span class="msg-toggle-track" aria-hidden="true"></span>
+              <span class="msg-toggle-label">Graficar mensajes</span>
+            </label>
           </div>
           <div class="toolbar-right">
             <span id="hybrid-window-info" class="window-info-text mono">Ventana: --</span>

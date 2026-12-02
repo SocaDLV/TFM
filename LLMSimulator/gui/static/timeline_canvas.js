@@ -171,6 +171,61 @@ function setupHiDPICanvas(canvas) {
   return { width, height, dpr, ctx };
 }
 
+function getMessageOpBadgeMeta(opType) {
+  const s = String(opType || "").toLowerCase();
+  if (s.includes("gather")) return { label: "MoE Gather", cls: "badge-gather" };
+  if (s.includes("all_reduce") || s.includes("allreduce")) return { label: "AllReduce", cls: "badge-allreduce" };
+  return { label: "MoE Scatter", cls: "badge-scatter" };
+}
+
+function formatByteSize(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(2)} KB`;
+  return `${Math.round(b).toLocaleString()} B`;
+}
+
+function formatCompactMsgLabel(m) {
+  return `#${m.msg_id} G${m.src}→G${m.dst}`;
+}
+
+function buildMessageTooltipHtml(msg, clkNs = 1.0) {
+  const badge = getMessageOpBadgeMeta(msg.op_type);
+  const startFmt = formatSimUnit(msg.msg_start_ns * clkNs);
+  const injFmt = formatSimUnit(msg.msg_first_inject_ns * clkNs);
+  const endFmt = formatSimUnit(msg.msg_end_ns * clkNs);
+  const totalDur = Math.max(0, Number(msg.msg_end_ns) - Number(msg.msg_start_ns));
+  const totFmt = formatSimUnit(totalDur * clkNs, true);
+  const fltFmt = formatSimUnit(Number(msg.active_flight_ns || 0) * clkNs, true);
+  const waitFmt = formatSimUnit(Number(msg.queue_wait_ns || 0) * clkNs, true);
+  const avgQ = Number(msg.avg_queueing_cycles || 0);
+  const maxQ = Number(msg.max_queueing_cycles || 0);
+  const avgNet = Number(msg.avg_network_cycles || 0);
+  const maxNet = Number(msg.max_network_cycles || 0);
+
+  return `
+    <div class="tooltip-header">
+      <span class="badge ${badge.cls}">${badge.label}</span>
+      <span class="tooltip-gpu">Mensaje #${msg.msg_id} | GPU ${msg.src} → GPU ${msg.dst}</span>
+    </div>
+    <div class="tooltip-body">
+      <div class="tooltip-row"><span>Capa / Colectiva:</span> <strong>${msg.op_label || (badge.label + " #" + (msg.op_idx || 1))}</strong></div>
+      <div class="tooltip-row"><span>Composición:</span> <strong>${Number(msg.num_packets).toLocaleString()} paquetes | ${Number(msg.num_flits).toLocaleString()} flits (${Number(msg.size_bytes).toLocaleString()} B · ${formatByteSize(msg.size_bytes)})</strong></div>
+      <hr class="tooltip-divider">
+      <div class="tooltip-row"><span>Creación Mensaje:</span> <code>${startFmt}</code></div>
+      <div class="tooltip-row"><span>Primera Inyección:</span> <code>${injFmt}</code></div>
+      <div class="tooltip-row"><span>Última Recepción:</span> <code>${endFmt}</code></div>
+      <hr class="tooltip-divider">
+      <div class="tooltip-row"><span>Duración Total:</span> <strong class="highlight-val">${totFmt}</strong></div>
+      <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">En Vuelo Activo (Azul):</span> <strong>${fltFmt}</strong></div>
+      <div class="tooltip-row"><span style="color:var(--warning);font-weight:600;">En Cola / Espera (Ámbar):</span> <strong>${waitFmt}</strong></div>
+      <hr class="tooltip-divider">
+      <div class="tooltip-row"><span>Cola NIC (Media / Máx):</span> <strong>${Math.round(avgQ).toLocaleString()} / ${Math.round(maxQ).toLocaleString()} c</strong></div>
+      <div class="tooltip-row"><span>Vuelo NoC (Media / Máx):</span> <strong>${Math.round(avgNet).toLocaleString()} / ${Math.round(maxNet).toLocaleString()} c</strong></div>
+    </div>
+  `;
+}
+
 /* ==========================================================================
    1. ChronogramCanvas (Sub-vista A: Cronograma GPU Ciclo a Ciclo)
    ========================================================================== */
@@ -800,7 +855,9 @@ class PacketFlightCanvas {
     this.onPageChange = onPageChange;
 
     this.packetsData = null; // response from /api/results/packets
+    this.messagesData = null; // response from /api/results/messages
     this.hoveredPacket = null;
+    this.messageView = false;
 
     this.marginLeft = 110;
     this.marginRight = 30;
@@ -816,13 +873,28 @@ class PacketFlightCanvas {
     window.addEventListener("resize", () => this.render());
   }
 
+  setMessageView(enabled) {
+    this.messageView = Boolean(enabled);
+    this.marginLeft = 110;
+    this.hideTooltip();
+    this.render();
+  }
+
   loadData(packetsResponse) {
     this.packetsData = packetsResponse;
     this.render();
   }
 
+  loadMessagesData(messagesResponse) {
+    this.messagesData = messagesResponse;
+    this.render();
+  }
+
   handleMouseMove(e) {
-    if (!this.packetsData || !this.packetsData.packets || this.packetsData.packets.length === 0) {
+    const rows = this.messageView
+      ? ((this.messagesData && this.messagesData.messages) ? this.messagesData.messages : [])
+      : ((this.packetsData && this.packetsData.packets) ? this.packetsData.packets : []);
+    if (!rows || rows.length === 0) {
       this.hideTooltip();
       return;
     }
@@ -837,17 +909,35 @@ class PacketFlightCanvas {
       return;
     }
 
-    const packets = this.packetsData.packets;
     const plotHeight = rect.height - this.headerHeight - this.footerHeight;
-    const rowHeight = plotHeight / packets.length;
+    const rowHeight = plotHeight / rows.length;
 
     const rowIdx = Math.floor((mouseY - this.headerHeight) / rowHeight);
-    if (rowIdx >= 0 && rowIdx < packets.length) {
-      const pkt = packets[rowIdx];
-      this.showTooltip(pkt, e.clientX, e.clientY);
+    if (rowIdx >= 0 && rowIdx < rows.length) {
+      const item = rows[rowIdx];
+      if (this.messageView) {
+        this.showMessageTooltip(item, e.clientX, e.clientY);
+      } else {
+        this.showTooltip(item, e.clientX, e.clientY);
+      }
     } else {
       this.hideTooltip();
     }
+  }
+
+  showMessageTooltip(msg, clientX, clientY) {
+    if (!this.tooltip) return;
+    const clkNs = (this.messagesData && this.messagesData.clock_period_ns) || 1.0;
+    this.tooltip.innerHTML = buildMessageTooltipHtml(msg, clkNs);
+    this.tooltip.classList.remove("hidden");
+
+    const tipRect = this.tooltip.getBoundingClientRect();
+    let left = clientX + 15;
+    let top = clientY + 15;
+    if (left + tipRect.width > window.innerWidth - 10) left = clientX - tipRect.width - 15;
+    if (top + tipRect.height > window.innerHeight - 10) top = window.innerHeight - tipRect.height - 10;
+    this.tooltip.style.left = `${Math.max(10, left)}px`;
+    this.tooltip.style.top = `${Math.max(10, top)}px`;
   }
 
   showTooltip(pkt, clientX, clientY) {
@@ -902,32 +992,59 @@ class PacketFlightCanvas {
 
   render() {
     if (!this.canvas) return;
+    const activeData = this.messageView ? this.messagesData : this.packetsData;
+    const rows = this.messageView
+      ? ((this.messagesData && this.messagesData.messages) ? this.messagesData.messages : [])
+      : ((this.packetsData && this.packetsData.packets) ? this.packetsData.packets : []);
+
+    const minRowH = 18;
+    const baseH = 480;
+    const neededH = rows && rows.length > 0
+      ? Math.max(baseH, this.headerHeight + this.footerHeight + rows.length * minRowH)
+      : baseH;
+    if (this.canvas.style.height !== `${neededH}px`) {
+      this.canvas.style.height = `${neededH}px`;
+    }
+
     const { width, height, ctx } = setupHiDPICanvas(this.canvas);
     const t = getCanvasTheme();
 
     ctx.fillStyle = t.bg;
     ctx.fillRect(0, 0, width, height);
 
-    if (!this.packetsData || !this.packetsData.packets || this.packetsData.packets.length === 0) {
+    if (!activeData || !rows || rows.length === 0) {
       ctx.fillStyle = t.textMuted;
       ctx.font = "14px JetBrains Mono, monospace";
       ctx.textAlign = "center";
-      ctx.fillText("No hay paquetes disponibles en este rango o la simulación no tuvo SIM_DEBUG_PIDS activado.", width / 2, height / 2);
+      ctx.fillText(
+        this.messageView
+          ? "No hay mensajes lógicos disponibles en este rango o la simulación no tuvo SIM_DEBUG_PIDS activado."
+          : "No hay paquetes disponibles en este rango o la simulación no tuvo SIM_DEBUG_PIDS activado.",
+        width / 2,
+        height / 2
+      );
       return;
     }
 
-    const packets = this.packetsData.packets;
+    const packets = rows;
     const plotWidth = width - this.marginLeft - this.marginRight;
     const plotHeight = height - this.headerHeight - this.footerHeight;
-    const clkNs = this.packetsData.clock_period_ns || 1.0;
+    const clkNs = activeData.clock_period_ns || 1.0;
 
-    // Determine min and max BookSim2 cycles in this window
+    // Determine min and max BookSim2 cycles / ns in this window
     let minCycle = Infinity;
     let maxCycle = -Infinity;
-    packets.forEach(p => {
-      if (p.creation_cycle < minCycle) minCycle = p.creation_cycle;
-      if (p.receive_cycle > maxCycle) maxCycle = p.receive_cycle;
-    });
+    if (this.messageView) {
+      rows.forEach(m => {
+        if (m.msg_start_ns < minCycle) minCycle = m.msg_start_ns;
+        if (m.msg_end_ns > maxCycle) maxCycle = m.msg_end_ns;
+      });
+    } else {
+      packets.forEach(p => {
+        if (p.creation_cycle < minCycle) minCycle = p.creation_cycle;
+        if (p.receive_cycle > maxCycle) maxCycle = p.receive_cycle;
+      });
+    }
 
     if (minCycle === Infinity) { minCycle = 0; maxCycle = 1000; }
     // Add small margin around cycles
@@ -936,7 +1053,7 @@ class PacketFlightCanvas {
     const endCycle = startCycle + cycleSpan;
 
     // 1. Subtle background collective bands
-    if (this.packetsData.collective_phases) {
+    if (!this.messageView && this.packetsData && this.packetsData.collective_phases) {
       this.packetsData.collective_phases.forEach(phase => {
         if (phase.end_cycle >= startCycle && phase.start_cycle <= endCycle) {
           const x1 = this.marginLeft + ((Math.max(phase.start_cycle, startCycle) - startCycle) / cycleSpan) * plotWidth;
@@ -955,41 +1072,103 @@ class PacketFlightCanvas {
     // 2. Dual Axes (Top: ns, Bottom: BookSim2 cycles)
     this.drawDualAxes(ctx, width, height, plotWidth, startCycle, endCycle, cycleSpan, clkNs, t);
 
-    // 3. Render Packet Gantt bars
-    const rowHeight = plotHeight / packets.length;
+    // 3. Render Packet or Backend Logical Message Gantt bars
+    const rowHeight = plotHeight / Math.max(1, rows.length);
 
-    packets.forEach((p, idx) => {
-      const y = this.headerHeight + idx * rowHeight;
-      const barH = Math.max(2, rowHeight - 2);
+    if (this.messageView) {
+      rows.forEach((m, idx) => {
+        const y = this.headerHeight + idx * rowHeight;
+        const barH = Math.max(4, Math.min(14, rowHeight - 4));
+        const barY = y + (rowHeight - barH) / 2;
 
-      // Alternating row background
-      if (idx % 2 === 0) {
-        ctx.fillStyle = t.altRowBg;
-        ctx.fillRect(0, y, width, rowHeight);
-      }
+        if (idx % 2 === 0) {
+          ctx.fillStyle = t.altRowBg;
+          ctx.fillRect(0, y, width, rowHeight);
+        }
 
-      // Left label: PID and nodes
-      ctx.fillStyle = t.textSecondary;
-      ctx.font = "10px JetBrains Mono, monospace";
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(`#${p.pid} G${p.src}->G${p.dst}`, this.marginLeft - 8, y + rowHeight / 2);
+        // Clipped compact label in left column (0 .. marginLeft - 6)
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, y, Math.max(1, this.marginLeft - 6), rowHeight);
+        ctx.clip();
+        ctx.fillStyle = t.textSecondary;
+        ctx.font = "10px JetBrains Mono, monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(formatCompactMsgLabel(m), this.marginLeft - 8, y + rowHeight / 2);
+        ctx.restore();
 
-      // Segment 1: Queueing Delay (Orange)
-      const xCreate = this.marginLeft + ((p.creation_cycle - startCycle) / cycleSpan) * plotWidth;
-      const xInject = this.marginLeft + ((p.inject_cycle - startCycle) / cycleSpan) * plotWidth;
-      const queueW = Math.max(1, xInject - xCreate);
+        // Clipped plot bars (marginLeft .. width - marginRight)
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(this.marginLeft, y, plotWidth, rowHeight);
+        ctx.clip();
 
-      ctx.fillStyle = t.queueFill;
-      ctx.fillRect(xCreate, y + 1, queueW, barH);
+        const xStart = this.marginLeft + ((m.msg_start_ns - startCycle) / cycleSpan) * plotWidth;
+        const xEnd = this.marginLeft + ((m.msg_end_ns - startCycle) / cycleSpan) * plotWidth;
+        const totalW = Math.max(2, xEnd - xStart);
 
-      // Segment 2: NoC Flight Time (Blue)
-      const xReceive = this.marginLeft + ((p.receive_cycle - startCycle) / cycleSpan) * plotWidth;
-      const flightW = Math.max(1, xReceive - xInject);
+        // Base bar in Amber: all intervals outside U_flight stay amber (NIC queue / wait)
+        ctx.fillStyle = t.queueFill;
+        ctx.fillRect(xStart, barY, totalW, barH);
 
-      ctx.fillStyle = t.flightFill;
-      ctx.fillRect(xInject, y + 1, flightW, barH);
-    });
+        // Overlay Blue intervals: exact union U_flight of active in-flight packets
+        ctx.fillStyle = t.flightFill;
+        (m.flight_intervals || []).forEach(([ivStart, ivEnd]) => {
+          const xi = this.marginLeft + ((ivStart - startCycle) / cycleSpan) * plotWidth;
+          const xe = this.marginLeft + ((ivEnd - startCycle) / cycleSpan) * plotWidth;
+          const wIv = Math.max(1.5, xe - xi);
+          ctx.fillRect(xi, barY, Math.min(wIv, Math.max(1.5, (xStart + totalW) - xi)), barH);
+        });
+        ctx.restore();
+      });
+    } else {
+      packets.forEach((p, idx) => {
+        const y = this.headerHeight + idx * rowHeight;
+        const barH = Math.max(2, Math.min(14, rowHeight - 2));
+        const barY = y + (rowHeight - barH) / 2;
+
+        // Alternating row background
+        if (idx % 2 === 0) {
+          ctx.fillStyle = t.altRowBg;
+          ctx.fillRect(0, y, width, rowHeight);
+        }
+
+        // Clipped left label: PID and nodes
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, y, Math.max(1, this.marginLeft - 6), rowHeight);
+        ctx.clip();
+        ctx.fillStyle = t.textSecondary;
+        ctx.font = "10px JetBrains Mono, monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`#${p.pid} G${p.src}->G${p.dst}`, this.marginLeft - 8, y + rowHeight / 2);
+        ctx.restore();
+
+        // Clipped packet segments
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(this.marginLeft, y, plotWidth, rowHeight);
+        ctx.clip();
+
+        // Segment 1: Queueing Delay (Orange)
+        const xCreate = this.marginLeft + ((p.creation_cycle - startCycle) / cycleSpan) * plotWidth;
+        const xInject = this.marginLeft + ((p.inject_cycle - startCycle) / cycleSpan) * plotWidth;
+        const queueW = Math.max(1, xInject - xCreate);
+
+        ctx.fillStyle = t.queueFill;
+        ctx.fillRect(xCreate, barY, queueW, barH);
+
+        // Segment 2: NoC Flight Time (Blue)
+        const xReceive = this.marginLeft + ((p.receive_cycle - startCycle) / cycleSpan) * plotWidth;
+        const flightW = Math.max(1, xReceive - xInject);
+
+        ctx.fillStyle = t.flightFill;
+        ctx.fillRect(xInject, barY, flightW, barH);
+        ctx.restore();
+      });
+    }
   }
 
   drawDualAxes(ctx, width, height, plotWidth, startCycle, endCycle, cycleSpan, clkNs, theme) {
@@ -1068,6 +1247,8 @@ class HybridPacketCanvas {
     this.onHoverPacket = onHoverPacket || null;
 
     this.packetsData = null; // { packets: [...] }
+    this.messagesData = null; // { messages: [...] }
+    this.messageView = false;
     this.viewStartNs = 0;
     this.viewEndNs = 20000;
     this.minTimeNs = 0;
@@ -1097,6 +1278,25 @@ class HybridPacketCanvas {
     });
   }
 
+  setMessageView(enabled) {
+    this.messageView = Boolean(enabled);
+    this.marginLeft = 85;
+    this._syncSpacer();
+    this.hoveredRowIdx = -1;
+    this.hideTooltip();
+    this.render();
+  }
+
+  _syncSpacer() {
+    const rows = this.messageView
+      ? ((this.messagesData && this.messagesData.messages) ? this.messagesData.messages : [])
+      : ((this.packetsData && this.packetsData.packets) ? this.packetsData.packets : []);
+    const neededH = Math.max(600, rows.length * this.ROW_HEIGHT);
+    if (this.spacerEl) {
+      this.spacerEl.style.height = `${neededH}px`;
+    }
+  }
+
   loadData(packetsResponse, viewStartNs, viewEndNs) {
     if (Array.isArray(packetsResponse)) {
       this.packetsData = { packets: packetsResponse };
@@ -1106,14 +1306,16 @@ class HybridPacketCanvas {
     if (viewStartNs !== undefined) this.viewStartNs = viewStartNs;
     if (viewEndNs !== undefined) this.viewEndNs = viewEndNs;
 
-    const packets = this.packetsData.packets || [];
-    const totalPackets = packets.length;
-    const neededH = Math.max(600, totalPackets * this.ROW_HEIGHT);
+    this._syncSpacer();
+    this.render();
+  }
 
-    if (this.spacerEl) {
-      this.spacerEl.style.height = `${neededH}px`;
-    }
+  loadMessagesData(messagesResponse, viewStartNs, viewEndNs) {
+    this.messagesData = messagesResponse || { messages: [] };
+    if (viewStartNs !== undefined) this.viewStartNs = viewStartNs;
+    if (viewEndNs !== undefined) this.viewEndNs = viewEndNs;
 
+    this._syncSpacer();
     this.render();
   }
 
@@ -1222,16 +1424,25 @@ class HybridPacketCanvas {
     ctx.fillRect(0, 0, width, height);
 
     const packets = this.packetsData && this.packetsData.packets ? this.packetsData.packets : [];
-    const totalPackets = packets.length;
+    const messages = this.messagesData && this.messagesData.messages ? this.messagesData.messages : [];
+    const rows = this.messageView ? messages : packets;
+    const activeData = this.messageView ? this.messagesData : this.packetsData;
+    const totalRows = rows.length;
 
-    if (totalPackets === 0) {
+    if (totalRows === 0) {
       ctx.fillStyle = tTheme.textMuted;
       ctx.font = "12px JetBrains Mono, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("No hay paquetes en tránsito dentro de esta ventana de tiempo.", width / 2, height / 2);
+      ctx.fillText(
+        this.messageView
+          ? "No hay mensajes lógicos activos en esta ventana de tiempo."
+          : "No hay paquetes en tránsito dentro de esta ventana de tiempo.",
+        width / 2,
+        height / 2
+      );
       if (this.visibleInfoEl) {
-        this.visibleInfoEl.textContent = "Mostrando paquetes 0 de 0";
+        this.visibleInfoEl.textContent = this.messageView ? "Mostrando mensajes 0 de 0" : "Mostrando paquetes 0 de 0";
         this.visibleInfoEl.classList.remove("is-truncated");
       }
       return;
@@ -1239,17 +1450,23 @@ class HybridPacketCanvas {
 
     const scrollTop = this.scrollContainer.scrollTop;
     const firstIdx = Math.max(0, Math.floor(scrollTop / this.ROW_HEIGHT));
-    const lastIdx = Math.min(totalPackets - 1, Math.ceil((scrollTop + viewportH) / this.ROW_HEIGHT));
+    const lastIdx = Math.min(totalRows - 1, Math.ceil((scrollTop + viewportH) / this.ROW_HEIGHT));
 
     if (this.visibleInfoEl) {
-      const isTruncated = Boolean(this.packetsData && this.packetsData.truncated);
-      if (isTruncated) {
-        const totalInWin = this.packetsData.total_in_window != null ? this.packetsData.total_in_window : totalPackets;
-        const retCount = this.packetsData.returned != null ? this.packetsData.returned : totalPackets;
+      const isTruncated = Boolean(activeData && activeData.truncated);
+      if (this.messageView) {
+        const totalInWin = activeData && activeData.total_in_window != null ? activeData.total_in_window : totalRows;
+        this.visibleInfoEl.textContent = isTruncated
+          ? `Mostrando mensajes ${firstIdx + 1}–${lastIdx + 1} de ${totalRows.toLocaleString()} (total ventana: ${totalInWin.toLocaleString()})`
+          : `Mostrando mensajes ${firstIdx + 1}–${lastIdx + 1} de ${totalRows.toLocaleString()}`;
+        this.visibleInfoEl.classList.toggle("is-truncated", isTruncated);
+      } else if (isTruncated) {
+        const totalInWin = activeData.total_in_window != null ? activeData.total_in_window : totalRows;
+        const retCount = activeData.returned != null ? activeData.returned : totalRows;
         this.visibleInfoEl.textContent = `Mostrando ${retCount.toLocaleString()} de ${totalInWin.toLocaleString()} paquetes (muestreo macro — haz zoom para ver el 100% exacto)`;
         this.visibleInfoEl.classList.add("is-truncated");
       } else {
-        this.visibleInfoEl.textContent = `Mostrando paquetes ${firstIdx + 1}–${lastIdx + 1} de ${totalPackets.toLocaleString()}`;
+        this.visibleInfoEl.textContent = `Mostrando paquetes ${firstIdx + 1}–${lastIdx + 1} de ${totalRows.toLocaleString()}`;
         this.visibleInfoEl.classList.remove("is-truncated");
       }
     }
@@ -1260,40 +1477,91 @@ class HybridPacketCanvas {
 
     const barH = 14;
 
-    for (let i = firstIdx; i <= lastIdx; i++) {
-      const p = packets[i];
-      const y = (i * this.ROW_HEIGHT) - scrollTop;
+    if (this.messageView) {
+      for (let i = firstIdx; i <= lastIdx; i++) {
+        const m = rows[i];
+        const y = (i * this.ROW_HEIGHT) - scrollTop;
 
-      // Row background
-      if (i === this.hoveredRowIdx) {
-        ctx.fillStyle = tTheme.hoverRowBg;
-        ctx.fillRect(0, y, width, this.ROW_HEIGHT);
-      } else if (i % 2 === 0) {
-        ctx.fillStyle = tTheme.altRowBg;
-        ctx.fillRect(0, y, width, this.ROW_HEIGHT);
+        if (i === this.hoveredRowIdx) {
+          ctx.fillStyle = tTheme.hoverRowBg;
+          ctx.fillRect(0, y, width, this.ROW_HEIGHT);
+        } else if (i % 2 === 0) {
+          ctx.fillStyle = tTheme.altRowBg;
+          ctx.fillRect(0, y, width, this.ROW_HEIGHT);
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, y, Math.max(1, this.marginLeft - 6), this.ROW_HEIGHT);
+        ctx.clip();
+        ctx.fillStyle = (i === this.hoveredRowIdx) ? tTheme.accent : tTheme.textSecondary;
+        ctx.font = "9px JetBrains Mono, monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(formatCompactMsgLabel(m), this.marginLeft - 6, y + this.ROW_HEIGHT / 2);
+        ctx.restore();
+
+        // Clip bars strictly inside plot area [marginLeft, width - marginRight] so full messages crossing window edges stay crisp
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(this.marginLeft, y, plotWidth, this.ROW_HEIGHT);
+        ctx.clip();
+
+        const xStart = this.marginLeft + ((m.msg_start_ns - this.viewStartNs) / span) * plotWidth;
+        const xEnd = this.marginLeft + ((m.msg_end_ns - this.viewStartNs) / span) * plotWidth;
+        const totalW = Math.max(3, xEnd - xStart);
+
+        // Full message extent in Amber (cola NIC / espera sin vuelo activo)
+        ctx.fillStyle = tTheme.queueFill;
+        ctx.fillRect(xStart, y + 3, totalW, barH);
+
+        // Union U_flight of active in-flight intervals overlaid in Blue
+        ctx.fillStyle = tTheme.flightFill;
+        (m.flight_intervals || []).forEach(([ivStart, ivEnd]) => {
+          const xi = this.marginLeft + ((ivStart - this.viewStartNs) / span) * plotWidth;
+          const xe = this.marginLeft + ((ivEnd - this.viewStartNs) / span) * plotWidth;
+          const wIv = Math.max(2, xe - xi);
+          ctx.fillRect(xi, y + 3, wIv, barH);
+        });
+
+        ctx.restore();
       }
+    } else {
+      for (let i = firstIdx; i <= lastIdx; i++) {
+        const p = packets[i];
+        const y = (i * this.ROW_HEIGHT) - scrollTop;
 
-      // Left label: PID & GPU Nodes
-      ctx.fillStyle = (i === this.hoveredRowIdx) ? tTheme.accent : tTheme.textSecondary;
-      ctx.font = "9px JetBrains Mono, monospace";
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(`#${p.pid} G${p.src}->G${p.dst}`, this.marginLeft - 6, y + this.ROW_HEIGHT / 2);
+        // Row background
+        if (i === this.hoveredRowIdx) {
+          ctx.fillStyle = tTheme.hoverRowBg;
+          ctx.fillRect(0, y, width, this.ROW_HEIGHT);
+        } else if (i % 2 === 0) {
+          ctx.fillStyle = tTheme.altRowBg;
+          ctx.fillRect(0, y, width, this.ROW_HEIGHT);
+        }
 
-      // Segment 1: Queueing Delay in orange
-      const xStart = this.marginLeft + ((p.pkt_start_ns - this.viewStartNs) / span) * plotWidth;
-      const xInject = this.marginLeft + ((p.pkt_inject_ns - this.viewStartNs) / span) * plotWidth;
-      const queueW = Math.max(3, xInject - xStart);
+        // Left label: PID & GPU Nodes
+        ctx.fillStyle = (i === this.hoveredRowIdx) ? tTheme.accent : tTheme.textSecondary;
+        ctx.font = "9px JetBrains Mono, monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`#${p.pid} G${p.src}->G${p.dst}`, this.marginLeft - 6, y + this.ROW_HEIGHT / 2);
 
-      ctx.fillStyle = tTheme.queueFill;
-      ctx.fillRect(xStart, y + 3, queueW, barH);
+        // Segment 1: Queueing Delay in orange
+        const xStart = this.marginLeft + ((p.pkt_start_ns - this.viewStartNs) / span) * plotWidth;
+        const xInject = this.marginLeft + ((p.pkt_inject_ns - this.viewStartNs) / span) * plotWidth;
+        const queueW = Math.max(3, xInject - xStart);
 
-      // Segment 2: NoC Flight in blue
-      const xEnd = this.marginLeft + ((p.pkt_end_ns - this.viewStartNs) / span) * plotWidth;
-      const flightW = Math.max(3, xEnd - xInject);
+        ctx.fillStyle = tTheme.queueFill;
+        ctx.fillRect(xStart, y + 3, queueW, barH);
 
-      ctx.fillStyle = tTheme.flightFill;
-      ctx.fillRect(xInject, y + 3, flightW, barH);
+        // Segment 2: NoC Flight in blue
+        const xEnd = this.marginLeft + ((p.pkt_end_ns - this.viewStartNs) / span) * plotWidth;
+        const flightW = Math.max(3, xEnd - xInject);
+
+        ctx.fillStyle = tTheme.flightFill;
+        ctx.fillRect(xInject, y + 3, flightW, barH);
+      }
     }
 
     // Vertical crosshair guide
@@ -1310,10 +1578,11 @@ class HybridPacketCanvas {
   }
 
   getPacketAt(clientX, clientY) {
-    if (!this.packetsData || !this.packetsData.packets || this.packetsData.packets.length === 0) return null;
-    const packets = this.packetsData.packets;
+    const packets = (this.packetsData && this.packetsData.packets) ? this.packetsData.packets : [];
+    const messages = (this.messagesData && this.messagesData.messages) ? this.messagesData.messages : [];
+    const rows = this.messageView ? messages : packets;
+    if (!rows || rows.length === 0) return null;
     const rect = this.canvas.getBoundingClientRect();
-    const localX = clientX - rect.left;
     const localY = clientY - rect.top;
 
     if (localY < 0 || localY > rect.height) return null;
@@ -1321,38 +1590,43 @@ class HybridPacketCanvas {
     const virtualY = this.scrollContainer.scrollTop + localY;
     const idx = Math.floor(virtualY / this.ROW_HEIGHT);
 
-    if (idx >= 0 && idx < packets.length) {
-      return { packet: packets[idx], rowIdx: idx };
+    if (idx >= 0 && idx < rows.length) {
+      return { packet: rows[idx], rowIdx: idx, isMessage: this.messageView };
     }
     return null;
   }
 
-  showTooltip(pkt, clientX, clientY) {
+  showTooltip(item, clientX, clientY) {
     if (!this.tooltip) return;
 
-    const queueC = pkt.queue_delay_cycles;
-    const flightC = pkt.flight_cycles;
-    const totalC = pkt.total_latency_cycles;
-    const bytes = (pkt.flits || 9) * 16;
+    if (this.messageView || (item && item.msg_id != null)) {
+      this.tooltip.innerHTML = buildMessageTooltipHtml(item, 1.0);
+    } else {
+      const pkt = item;
+      const queueC = pkt.queue_delay_cycles;
+      const flightC = pkt.flight_cycles;
+      const totalC = pkt.total_latency_cycles;
+      const bytes = pkt.size_bytes != null ? pkt.size_bytes : ((pkt.flits || 9) * 32);
 
-    this.tooltip.innerHTML = `
-      <div class="tooltip-header">
-        <span class="badge badge-scatter">PID #${pkt.pid}</span>
-        <span class="tooltip-gpu">GPU ${pkt.src} → GPU ${pkt.dst}</span>
-      </div>
-      <div class="tooltip-body">
-        <div class="tooltip-row"><span>Operación / Tipo:</span> <strong>${pkt.op_type} Nº${pkt.op_idx || 1}</strong></div>
-        <div class="tooltip-row"><span>Carga Útil:</span> <strong>${pkt.flits} flits (${bytes} bytes)</strong></div>
-        <hr class="tooltip-divider">
-        <div class="tooltip-row"><span style="color:var(--warning);font-weight:600;">Retardo en Cola NIC:</span> <strong>${Math.round(queueC).toLocaleString()} c (${formatSimUnit(queueC)})</strong></div>
-        <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">Vuelo NoC (Travesía):</span> <strong>${Math.round(flightC).toLocaleString()} c (${formatSimUnit(flightC)})</strong></div>
-        <div class="tooltip-row"><span>Latencia de Paquete:</span> <strong class="highlight-val">${Math.round(totalC).toLocaleString()} c (${formatSimUnit(totalC)})</strong></div>
-        <hr class="tooltip-divider">
-        <div class="tooltip-row"><span>Ciclo / T Creación:</span> <code>${formatSimUnit(pkt.pkt_start_ns)}</code></div>
-        <div class="tooltip-row"><span>Ciclo / T Inyección:</span> <code>${formatSimUnit(pkt.pkt_inject_ns)}</code></div>
-        <div class="tooltip-row"><span>Ciclo / T Recepción:</span> <code>${formatSimUnit(pkt.pkt_end_ns)}</code></div>
-      </div>
-    `;
+      this.tooltip.innerHTML = `
+        <div class="tooltip-header">
+          <span class="badge badge-scatter">PID #${pkt.pid}</span>
+          <span class="tooltip-gpu">GPU ${pkt.src} → GPU ${pkt.dst}</span>
+        </div>
+        <div class="tooltip-body">
+          <div class="tooltip-row"><span>Operación / Tipo:</span> <strong>${pkt.op_type} Nº${pkt.op_idx || 1}</strong></div>
+          <div class="tooltip-row"><span>Carga Útil:</span> <strong>${pkt.flits} flits (${formatByteSize(bytes)})</strong></div>
+          <hr class="tooltip-divider">
+          <div class="tooltip-row"><span style="color:var(--warning);font-weight:600;">Retardo en Cola NIC:</span> <strong>${Math.round(queueC).toLocaleString()} c (${formatSimUnit(queueC)})</strong></div>
+          <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">Vuelo NoC (Travesía):</span> <strong>${Math.round(flightC).toLocaleString()} c (${formatSimUnit(flightC)})</strong></div>
+          <div class="tooltip-row"><span>Latencia de Paquete:</span> <strong class="highlight-val">${Math.round(totalC).toLocaleString()} c (${formatSimUnit(totalC)})</strong></div>
+          <hr class="tooltip-divider">
+          <div class="tooltip-row"><span>Ciclo / T Creación:</span> <code>${formatSimUnit(pkt.pkt_start_ns)}</code></div>
+          <div class="tooltip-row"><span>Ciclo / T Inyección:</span> <code>${formatSimUnit(pkt.pkt_inject_ns)}</code></div>
+          <div class="tooltip-row"><span>Ciclo / T Recepción:</span> <code>${formatSimUnit(pkt.pkt_end_ns)}</code></div>
+        </div>
+      `;
+    }
 
     this.tooltip.classList.remove("hidden");
 
@@ -1397,6 +1671,7 @@ class HybridSyncController {
       this.windowInfoEl = opts.windowInfoEl;
       this.packetBadgeEl = opts.packetBadgeEl;
       this.fetchPacketsWindowFn = opts.fetchPacketsWindowFn;
+      this.fetchMessagesWindowFn = opts.fetchMessagesWindowFn || null;
       this.onViewportChange = opts.onViewportChange || null;
     } else {
       this.chronoCanvasEl = optsOrChronoEl;
@@ -1407,6 +1682,7 @@ class HybridSyncController {
       this.packetsVisibleInfoEl = null;
       this.tooltipEl = tooltipEl;
       this.fetchPacketsWindowFn = fetchPacketsWindowFn;
+      this.fetchMessagesWindowFn = null;
       this.onViewportChange = onViewportChange || null;
     }
 
@@ -1460,14 +1736,23 @@ class HybridSyncController {
       const rect = canvasTarget.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const plotWidth = rect.width - this.chronoCanvas.marginLeft - this.chronoCanvas.marginRight;
+      const srcCanvas = canvasTarget === this.packetsCanvasEl ? this.packetCanvas : this.chronoCanvas;
+      const srcPlotWidth = rect.width - srcCanvas.marginLeft - srcCanvas.marginRight;
 
-      if (x >= this.chronoCanvas.marginLeft && x <= rect.width - this.chronoCanvas.marginRight) {
+      if (srcPlotWidth > 0 && x >= srcCanvas.marginLeft && x <= rect.width - srcCanvas.marginRight) {
         const span = this.viewEndNs - this.viewStartNs;
-        const mouseNs = this.viewStartNs + ((x - this.chronoCanvas.marginLeft) / plotWidth) * span;
+        const relRatio = (x - srcCanvas.marginLeft) / srcPlotWidth;
+        const mouseNs = this.viewStartNs + relRatio * span;
 
-        this.chronoCanvas.setCrosshair(x, mouseNs);
-        this.packetCanvas.setCrosshair(x, mouseNs);
+        const cRect = this.chronoCanvasEl.getBoundingClientRect();
+        const pRect = this.packetsCanvasEl.getBoundingClientRect();
+        const cPlotW = cRect.width - this.chronoCanvas.marginLeft - this.chronoCanvas.marginRight;
+        const pPlotW = pRect.width - this.packetCanvas.marginLeft - this.packetCanvas.marginRight;
+        const xChrono = this.chronoCanvas.marginLeft + relRatio * cPlotW;
+        const xPackets = this.packetCanvas.marginLeft + relRatio * pPlotW;
+
+        this.chronoCanvas.setCrosshair(xChrono, mouseNs);
+        this.packetCanvas.setCrosshair(xPackets, mouseNs);
 
         if (canvasTarget === this.packetsCanvasEl) {
           const res = this.packetCanvas.getPacketAt(e.clientX, e.clientY);
@@ -1743,10 +2028,48 @@ class HybridSyncController {
     this.fetchSeqId += 1;
   }
 
+  setMessageView(enabled) {
+    if (this.packetCanvas) {
+      this.packetCanvas.setMessageView(enabled);
+      const activeData = this.packetCanvas.messageView
+        ? this.packetCanvas.messagesData
+        : this.packetCanvas.packetsData;
+      this._updatePacketBadge(activeData);
+      this.triggerFetchPackets();
+    }
+  }
+
+  _updatePacketBadge(data) {
+    if (!this.packetBadgeEl || !data) return;
+    const count = data.total_in_window || 0;
+    const ret = data.returned != null ? data.returned : (data.messages ? data.messages.length : (data.packets ? data.packets.length : 0));
+    if (this.packetCanvas && this.packetCanvas.messageView) {
+      const msgs = data.messages || [];
+      const sumPkts = msgs.reduce((acc, m) => acc + (m.num_packets || 0), 0);
+      if (data.truncated) {
+        this.packetBadgeEl.textContent = `${ret.toLocaleString()}/${count.toLocaleString()} mensajes (${sumPkts.toLocaleString()} pkts reales)`;
+        this.packetBadgeEl.classList.add("is-truncated");
+      } else {
+        this.packetBadgeEl.textContent = `${count.toLocaleString()} mensajes (${sumPkts.toLocaleString()} pkts reales)`;
+        this.packetBadgeEl.classList.remove("is-truncated");
+      }
+      return;
+    }
+    if (data.truncated) {
+      this.packetBadgeEl.textContent = `${count.toLocaleString()} pkts (muestreo: ${ret.toLocaleString()})`;
+      this.packetBadgeEl.classList.add("is-truncated");
+    } else {
+      this.packetBadgeEl.textContent = `${count.toLocaleString()} paquetes en ventana`;
+      this.packetBadgeEl.classList.remove("is-truncated");
+    }
+  }
+
   triggerFetchPackets() {
     clearTimeout(this.fetchDebounceTimer);
     this.fetchDebounceTimer = setTimeout(async () => {
-      if (this.fetchPacketsWindowFn) {
+      const useMessages = Boolean(this.packetCanvas && this.packetCanvas.messageView && this.fetchMessagesWindowFn);
+      const fetchFn = useMessages ? this.fetchMessagesWindowFn : this.fetchPacketsWindowFn;
+      if (fetchFn) {
         if (this.fetchAbortController) {
           try {
             this.fetchAbortController.abort();
@@ -1756,20 +2079,14 @@ class HybridSyncController {
         const seqId = ++this.fetchSeqId;
         const signal = this.fetchAbortController ? this.fetchAbortController.signal : undefined;
 
-        const data = await this.fetchPacketsWindowFn(this.viewStartNs, this.viewEndNs, undefined, signal);
+        const data = await fetchFn(this.viewStartNs, this.viewEndNs, undefined, signal);
         if (data && seqId === this.fetchSeqId) {
-          this.packetCanvas.loadData(data, this.viewStartNs, this.viewEndNs);
-          if (this.packetBadgeEl) {
-            const count = data.total_in_window || 0;
-            const ret = data.returned != null ? data.returned : (data.packets ? data.packets.length : 0);
-            if (data.truncated) {
-              this.packetBadgeEl.textContent = `${count.toLocaleString()} pkts (muestreo: ${ret.toLocaleString()})`;
-              this.packetBadgeEl.classList.add("is-truncated");
-            } else {
-              this.packetBadgeEl.textContent = `${count.toLocaleString()} paquetes en ventana`;
-              this.packetBadgeEl.classList.remove("is-truncated");
-            }
+          if (useMessages) {
+            this.packetCanvas.loadMessagesData(data, this.viewStartNs, this.viewEndNs);
+          } else {
+            this.packetCanvas.loadData(data, this.viewStartNs, this.viewEndNs);
           }
+          this._updatePacketBadge(data);
         }
       }
     }, 60);

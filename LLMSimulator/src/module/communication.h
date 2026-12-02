@@ -181,4 +181,6 @@ class Sync__ : public Module {
                       BatchedSequence::Ptr sequences_metadata) override;
 };
 
+void notify_booksim_new_iteration();
+
 }  // namespace llm_system

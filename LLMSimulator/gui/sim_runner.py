@@ -150,12 +150,21 @@ class SimulationRunner:
                 f"debe ser divisible por el grado de Tensor Parallelism ({tensor_degree})."
             )
 
-        # Guardrail 4: Mixtral expert partitioning limit
-        if model.lower() == "mixtral" and total_devices > 8:
-            raise ValueError(
-                f"Límite de paralelismo excedido: Mixtral 8x7B contiene 8 expertos MoE; "
-                f"LLMSimulator no soporta particionar expertos entre más de 8 GPUs ({total_devices} solicitadas)."
-            )
+        # Guardrail 4: Mixtral hybrid EP x TP validation (8 experts max EP = 8)
+        if model.lower() == "mixtral" and total_devices % tensor_degree == 0:
+            ep = total_devices // tensor_degree
+            if ep > 8:
+                req_tp = max(2, math.ceil(total_devices / 8))
+                raise ValueError(
+                    f"Mixtral 8x7B tiene 8 expertos por capa (EP máximo = 8). "
+                    f"Para usar {total_devices} GPUs, configura Tensor Parallelism (TP = {req_tp}) "
+                    f"para dividir cada experto entre {req_tp} GPUs."
+                )
+            if 8 % ep != 0:
+                raise ValueError(
+                    f"Mixtral 8x7B requiere que 8 expertos sean divisibles entre EP = {ep} "
+                    f"(GPUs={total_devices}, TP={tensor_degree})."
+                )
 
         gpu_gen = str(params.get("gpu_gen", "B100")).strip()
         raw_proto = str(params.get("comm_protocol", "two_sided_nccl")).strip().lower()
@@ -308,6 +317,12 @@ class SimulationRunner:
         gantt_str = "on" if params["gantt"] else "off"
         nvlink_gen = 4 if params["gpu_gen"] in ("H100", "A100") else 5
 
+        if params["model"].lower() == "mixtral" and total_devices > 8:
+            tp_deg = params["tensor_degree"]
+            e_tp_dg = tp_deg if (8 % tp_deg == 0) else max(1, total_devices // 8)
+        else:
+            e_tp_dg = 1
+
         yaml_content = f"""model:
   model_name: {params["model"]}
 
@@ -320,7 +335,7 @@ system:
   num_device: {total_devices}
   processor_type: GPU
   distribution:
-    expert_tensor_degree: 1
+    expert_tensor_degree: {e_tp_dg}
     none_expert_tensor_degree: {params["tensor_degree"]}
   optimization:
     parallel_execution: {parallel_str}
@@ -422,21 +437,32 @@ log:
             with open(staging_dir / "command.txt", "w", encoding="utf-8") as cf:
                 cf.write(cmd_preview + "\n")
 
-            # 3. Preparar variables de entorno
+            # 3. Preparar variables de entorno (sin buffering para streaming en tiempo real)
             env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
             if params["debug_pids"]:
                 env["SIM_DEBUG_PIDS"] = "1"
             else:
                 env["SIM_DEBUG_PIDS"] = "0"
 
-            # 4. Iniciar subproceso
+            if params["model"].lower() == "mixtral" and params["total_devices"] > 8:
+                tp_deg = params["tensor_degree"]
+                e_tp_dg = tp_deg if (8 % tp_deg == 0) else max(1, params["total_devices"] // 8)
+            else:
+                e_tp_dg = 1
+            ep_deg = params["total_devices"] // e_tp_dg
+
+            # 4. Iniciar subproceso con line-buffering forzado (stdbuf -oL -eL)
             with self.lock:
                 self.log_lines.append(f"Iniciando Co-Simulación en Staging: {folder_name}")
                 self.log_lines.append(
                     f"Hardware: {params['gpu_gen']} | Protocolo MoE: {params['comm_protocol']} | "
                     f"Red: {dims_str} {params['topology'].upper()} (VCs={params['vcs']}, {params['routing']})"
                 )
-                self.log_lines.append(f"🧩 Paralelismo: Tensor Parallelism (TP) = {params['tensor_degree']} | Expert TP = 1")
+                self.log_lines.append(
+                    f"🧩 Paralelismo: Tensor Parallelism (TP) = {params['tensor_degree']} | "
+                    f"Expert TP = {e_tp_dg} | Expert Parallelism (EP) = {ep_deg}"
+                )
                 skew_desc = f"{params['skewness']} (Distribución Zipfiana)" if params['skewness'] > 0.0 else "0.0 (Uniforme)"
                 self.log_lines.append(f"⚖️ Desbalanceo MoE: Skewness = {skew_desc}")
                 self.log_lines.append(f"🧠 Concurrencia: Batch Size {params['batch_size']}")
@@ -461,8 +487,11 @@ log:
             log_file.write("-" * 65 + "\n")
             log_file.flush()
 
+            stdbuf_bin = shutil.which("stdbuf")
+            spawn_cmd = [stdbuf_bin, "-oL", "-eL", str(executable)] if stdbuf_bin else [str(executable)]
+
             process = subprocess.Popen(
-                [str(executable)],
+                spawn_cmd,
                 cwd=str(self.base_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -473,18 +502,24 @@ log:
 
             with self.lock:
                 self.current_process = process
+                self.progress_percent = 8
+                self.progress_detail = "Motor C++ y BookSim2 inicializados..."
 
-            # Seguimiento de progreso
+            # Seguimiento de progreso en tiempo real
             total_iters = max(1, params["iter"])
             model_key = params["model"].lower()
             layers_per_iter = self.model_layers.get(model_key, 32)
-            total_steps = total_iters * layers_per_iter
+            dense_prefix = 3 if model_key == "deepseekv3" else 0
+            ops_per_iter = max(1, layers_per_iter - dense_prefix)
+            total_op_steps = total_iters * ops_per_iter
             current_iter = 0
             current_layer = 0
+            last_phase_op = 0
 
             # Expresiones regulares para monitorear progreso
+            re_sim_iter = re.compile(r"\[SIM_ITER\]\s+(\d+)/(\d+)")
             re_layer = re.compile(r"(?:MoE_decoder_|decoder_)(\d+)")
-            re_cosim = re.compile(r"\[COSIM_ORACLE\]\s+(?:Scatter|Gather)\s+#(\d+)")
+            re_cosim = re.compile(r"\[(?:COSIM_ORACLE|COSIM_PROGRESS)\]\s+(Scatter|Gather|AllReduce)\s+#(\d+)")
             re_iter_start = re.compile(r"-------------start-----------------")
 
             track_pids_count = 0
@@ -508,9 +543,15 @@ log:
                 with self.lock:
                     self.log_lines.append(clean_line)
 
-                # Monitoreo de progreso
-                if re_iter_start.search(clean_line):
-                    current_iter = min(total_iters, current_iter + 1)
+                # Monitoreo de progreso granular por iteración, capa y colectiva NoC
+                if re_iter_start.search(clean_line) and current_iter == 0:
+                    current_iter = 1
+
+                m_sim_iter = re_sim_iter.search(clean_line)
+                if m_sim_iter:
+                    current_iter = max(1, min(total_iters, int(m_sim_iter.group(1))))
+                    current_layer = 0
+                    last_phase_op = 0
 
                 m_layer = re_layer.search(clean_line)
                 if m_layer:
@@ -518,20 +559,37 @@ log:
 
                 m_cosim = re_cosim.search(clean_line)
                 if m_cosim:
-                    op_idx = int(m_cosim.group(1))
-                    # Cada capa tiene Scatter y Gather
-                    current_layer = max(current_layer, op_idx)
+                    op_kind = m_cosim.group(1)
+                    op_idx = int(m_cosim.group(2))
+                    if op_kind == "AllReduce" and model_key == "llama":
+                        # Modelos densos ejecutan ~2 AllReduce por capa
+                        est_op = min(ops_per_iter, max(1, (op_idx + 1) // 2))
+                        last_phase_op = max(last_phase_op, est_op)
+                        current_layer = max(current_layer, est_op - 1)
+                    elif op_kind in ("Scatter", "Gather"):
+                        est_op = min(ops_per_iter, max(1, op_idx))
+                        last_phase_op = max(last_phase_op, est_op)
+                        current_layer = max(current_layer, min(layers_per_iter - 1, dense_prefix + est_op - 1))
 
-                # Calcular porcentaje aproximado
+                # Calcular porcentaje fluido [10% -> 94%] durante la simulación
                 eff_iter = max(1, current_iter)
-                steps_done = (eff_iter - 1) * layers_per_iter + min(current_layer + 1, layers_per_iter)
-                pct = min(98, max(5, int((steps_done / total_steps) * 100)))
+                layer_progress = max(last_phase_op, min(ops_per_iter, current_layer + 1 - dense_prefix))
+                steps_done = (eff_iter - 1) * ops_per_iter + max(0, layer_progress)
+                ratio = min(1.0, max(0.0, steps_done / max(1, total_op_steps)))
+                pct = min(94, max(8, int(10 + ratio * 84)))
 
                 with self.lock:
                     self.progress_percent = pct
-                    self.progress_detail = f"Iteración {eff_iter}/{total_iters} | Capa {current_layer + 1}/{layers_per_iter}"
+                    self.progress_detail = (
+                        f"Iteración {eff_iter}/{total_iters} | Capa {min(layers_per_iter, current_layer + 1)}/{layers_per_iter}"
+                    )
 
             process.wait()
+
+            if not self.aborted and process.returncode == 0:
+                with self.lock:
+                    self.progress_percent = 95
+                    self.progress_detail = "Recolectando trazas .trc y preparando staging..."
 
             if csv_file:
                 csv_file.flush()

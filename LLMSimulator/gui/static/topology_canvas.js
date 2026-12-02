@@ -108,28 +108,49 @@ class TopologyCanvas {
     this.nodePositions = {};
     const nodeRadius = n <= 8 ? 26 : 21;
 
-    // 1. Detect 3D Mesh / Torus (e.g. 2 2 2)
+    // 1. Detect 3D Mesh / Torus (e.g. "2 2 2" -> 8 nodes isometric cube)
     const dimNums = dimsStr.match(/\d+/g) || [];
-    if (dimNums.length === 3 && parseInt(dimNums[0]) * parseInt(dimNums[1]) * parseInt(dimNums[2]) === n) {
-      const kx = parseInt(dimNums[0]);
-      const ky = parseInt(dimNums[1]);
-      const kz = parseInt(dimNums[2]);
+    if (dimNums.length === 3 && parseInt(dimNums[0], 10) * parseInt(dimNums[1], 10) * parseInt(dimNums[2], 10) === n) {
+      const kx = parseInt(dimNums[0], 10);
+      const ky = parseInt(dimNums[1], 10);
+      const kz = parseInt(dimNums[2], 10);
 
-      const layerSpacing = Math.min(w * 0.45, 240);
-      const stepX = Math.min(120, (w * 0.4) / Math.max(1, kx - 1));
-      const stepY = Math.min(100, (h * 0.6) / Math.max(1, ky - 1));
+      const padX = Math.max(70, Math.min(110, w * 0.14));
+      const padY = Math.max(64, Math.min(95, h * 0.14));
+      const availW = Math.max(180, w - padX * 2);
+      const availH = Math.max(180, h - padY * 2);
 
+      // Solve isometric/oblique basis:
+      // posX(x, z) = x * stepX + z * depthX
+      // posY(y, z) = y * stepY - z * depthY
+      const zSlopeX = 0.62;
+      const zSlopeY = 0.48;
+      const denomX = Math.max(1, (kx - 1) + (kz - 1) * zSlopeX);
+      const denomY = Math.max(1, (ky - 1) + (kz - 1) * zSlopeY);
+
+      const stepX = Math.min(190, availW / denomX);
+      const stepY = Math.min(170, availH / denomY);
+      const depthX = stepX * zSlopeX;
+      const depthY = stepY * zSlopeY;
+
+      const totalW = (kx - 1) * stepX + (kz - 1) * depthX;
+      const minY = -(kz - 1) * depthY;
+      const maxY = (ky - 1) * stepY;
+      const originX = (w - totalW) / 2;
+      const originY = (h - (maxY - minY)) / 2 - minY;
+
+      const r3d = kz >= 3 || n > 12 ? 19 : 24;
       for (let z = 0; z < kz; z++) {
-        const layerOriginX = cx - (kz - 1) * layerSpacing / 2 + z * layerSpacing - (kx - 1) * stepX / 2;
-        const layerOriginY = cy - (ky - 1) * stepY / 2;
         for (let y = 0; y < ky; y++) {
           for (let x = 0; x < kx; x++) {
             const id = z * (kx * ky) + y * kx + x;
             if (id < n) {
               this.nodePositions[id] = {
-                x: layerOriginX + x * stepX,
-                y: layerOriginY + y * stepY,
-                r: nodeRadius,
+                x: originX + x * stepX + z * depthX,
+                y: originY + y * stepY - z * depthY,
+                r: r3d,
+                gridX: x,
+                gridY: y,
                 layerZ: z
               };
             }
@@ -535,13 +556,14 @@ class TopologyCanvas {
           cpX = midX + (dx / dist) * 70;
           cpY = midY + (dy / dist) * 70;
         } else {
-          // Curved 2D boundary wrap-around
+          // Curved 2D / 3D boundary wrap-around
           const dx = p2.x - p1.x;
           const dy = p2.y - p1.y;
           const dist = Math.sqrt(dx * dx + dy * dy) || 1;
           const nx = -dy / dist;
           const ny = dx / dist;
-          const offset = 42;
+          const is3D = p1.layerZ !== undefined && p2.layerZ !== undefined;
+          const offset = is3D ? 28 : 42;
           cpX = (p1.x + p2.x) / 2 + nx * offset;
           cpY = (p1.y + p2.y) / 2 + ny * offset;
         }

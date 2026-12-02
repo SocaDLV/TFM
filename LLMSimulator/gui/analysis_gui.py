@@ -9,6 +9,7 @@ y Curva de Saturación NoC) along with structured metric tables.
 import os
 import io
 import re
+import sys
 import json
 import base64
 from pathlib import Path
@@ -43,6 +44,33 @@ def _parse_folder_date(folder_name):
     return "N/A", 0.0
 
 
+def _scan_simulation_dir(base_path, is_staging):
+    """Scans a directory safely per subfolder so one malformed folder never fails the catalog."""
+    entries = []
+    if not base_path or not base_path.exists():
+        return entries
+
+    source_name = "staging" if is_staging else "saved"
+    for sub in sorted(base_path.iterdir()):
+        if not sub.is_dir():
+            continue
+        try:
+            trc_files = list(sub.glob("*device_*.trc"))
+            if not trc_files:
+                continue
+            date_display, ts = _parse_folder_date(sub.name)
+            meta = _extract_lightweight_meta(sub, is_staging=is_staging, date_display=date_display, ts=ts)
+            meta["is_unsaved"] = is_staging
+            meta["source"] = source_name
+            entries.append(meta)
+        except Exception as exc:
+            print(
+                f"[WARNING] list_all_simulations: error inspeccionando '{sub.name}' ({source_name}): {exc}",
+                file=sys.stderr,
+            )
+    return entries
+
+
 def list_all_simulations(results_dir, staging_dir=None):
     """
     Scans results_dir (build/results/) and optionally staging_dir (build/tmp_staging/)
@@ -55,33 +83,12 @@ def list_all_simulations(results_dir, staging_dir=None):
     staging_path = Path(staging_dir).resolve() if staging_dir else None
 
     # 1. Check Staging Simulation (Unsaved)
-    if staging_path and staging_path.exists():
-        for sub in sorted(staging_path.iterdir()):
-            if sub.is_dir():
-                trc_files = list(sub.glob("*device_*.trc"))
-                if trc_files:
-                    date_display, ts = _parse_folder_date(sub.name)
-                    meta = _extract_lightweight_meta(sub, is_staging=True, date_display=date_display, ts=ts)
-                    meta["is_unsaved"] = True
-                    meta["source"] = "staging"
-                    sims.append(meta)
+    sims.extend(_scan_simulation_dir(staging_path, is_staging=True))
 
-    # 2. Check Saved Simulations
-    if results_path and results_path.exists():
-        saved_sims = []
-        for sub in sorted(results_path.iterdir()):
-            if sub.is_dir():
-                trc_files = list(sub.glob("*device_*.trc"))
-                if trc_files:
-                    date_display, ts = _parse_folder_date(sub.name)
-                    meta = _extract_lightweight_meta(sub, is_staging=False, date_display=date_display, ts=ts)
-                    meta["is_unsaved"] = False
-                    meta["source"] = "saved"
-                    saved_sims.append(meta)
-
-        # Sort saved simulations by timestamp descending
-        saved_sims.sort(key=lambda x: x.get("timestamp_sort", 0.0), reverse=True)
-        sims.extend(saved_sims)
+    # 2. Check Saved Simulations sorted by timestamp descending
+    saved_sims = _scan_simulation_dir(results_path, is_staging=False)
+    saved_sims.sort(key=lambda x: x.get("timestamp_sort", 0.0), reverse=True)
+    sims.extend(saved_sims)
 
     return sims
 
@@ -107,9 +114,12 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
         default_topo = "mesh"
 
     net_dims = str(gpu_count)
-    m_dim = re.search(r"(\d+)x(\d+)dev", name)
-    if m_dim:
-        net_dims = f"{m_dim.group(1)} {m_dim.group(2)}"
+    m_dim3 = re.search(r"(\d+)x(\d+)x(\d+)dev", name)
+    m_dim2 = re.search(r"(\d+)x(\d+)dev", name)
+    if m_dim3:
+        net_dims = f"{m_dim3.group(1)} {m_dim3.group(2)} {m_dim3.group(3)}"
+    elif m_dim2:
+        net_dims = f"{m_dim2.group(1)} {m_dim2.group(2)}"
         default_topo = "mesh"
     elif re.search(r"(\d+)dev", name):
         net_dims = re.search(r"(\d+)dev", name).group(1)
@@ -201,18 +211,17 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
             if "mesh_4x2" in net_file or "4x2" in name:
                 meta["topology"] = "mesh"
                 meta["net_dims"] = "4 2"
-            elif k_val and n_val and k_val == "2" and n_val == "2":
-                meta["topology"] = "mesh"
-                meta["net_dims"] = "2 2"
-            elif k_val and n_val and k_val == "4" and n_val == "4":
-                meta["topology"] = "mesh"
-                meta["net_dims"] = "4 4"
+            elif k_val and n_val and k_val.isdigit() and n_val.isdigit():
+                meta["net_dims"] = " ".join([k_val] * int(n_val))
+                if k_val == "2" and n_val == "2" and meta.get("topology") not in ("torus", "ring"):
+                    meta["topology"] = "mesh"
         except Exception:
             pass
 
     # Fallback heuristics from folder name
+    has_parsed_multi_dim = bool(m_dim3 or m_dim2)
     for p in parts:
-        if p.endswith("dev") and not m_dim:
+        if p.endswith("dev") and not has_parsed_multi_dim:
             meta["net_dims"] = p[:-3]
         elif p.startswith("bs") and p[2:].isdigit():
             meta["batch_size"] = int(p[2:])

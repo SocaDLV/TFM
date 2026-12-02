@@ -123,7 +123,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnRegimeFree = document.getElementById("btn-regime-free");
   const btnRegimeMedium = document.getElementById("btn-regime-medium");
   const btnRegimeCritical = document.getElementById("btn-regime-critical");
+  const packetsLimitLabel = document.getElementById("packets-limit-label");
   const packetsLimitSelect = document.getElementById("packets-limit-select");
+  const chkPacketsMsgView = document.getElementById("chk-packets-msg-view");
   const packetsPageInfo = document.getElementById("packets-page-info");
   const packetsCanvasEl = document.getElementById("packets-canvas");
   const packetsTooltipEl = document.getElementById("packets-tooltip");
@@ -135,6 +137,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnHybridZoomIn = document.getElementById("btn-hybrid-zoom-in");
   const btnHybridZoomOut = document.getElementById("btn-hybrid-zoom-out");
   const btnHybridZoomReset = document.getElementById("btn-hybrid-zoom-reset");
+  const chkHybridMsgView = document.getElementById("chk-hybrid-msg-view");
   const hybridWindowInfo = document.getElementById("hybrid-window-info");
   const hybridPacketBadge = document.getElementById("hybrid-packet-badge");
   const hybridChronogramCanvasEl = document.getElementById("hybrid-chronogram-canvas");
@@ -377,11 +380,28 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
 
-    // Blocking Error 4: Mixtral Max GPUs
-    if (selectedModel === "mixtral" && totalGpus > 8) {
-      blockingErrors.push({
-        title: "Límite de Paralelismo MoE Excedido",
-        message: `Mixtral 8x7B contiene exactamente 8 expertos; LLMSimulator no soporta particionar expertos entre más de 8 procesadores (${totalGpus} GPUs configuradas).`
+    // Blocking Error 4: Mixtral Hybrid EP x TP validation (EP <= 8 experts max)
+    if (selectedModel === "mixtral" && totalGpus % tp === 0) {
+      const ep = totalGpus / tp;
+      if (ep > 8) {
+        const reqTp = Math.max(2, Math.ceil(totalGpus / 8));
+        blockingErrors.push({
+          title: "Límite de Paralelismo MoE Excedido",
+          message: `Mixtral 8x7B tiene 8 expertos por capa (EP máximo = 8). Para usar ${totalGpus} GPUs, configura Tensor Parallelism (TP = ${reqTp}) para dividir cada experto entre ${reqTp} GPUs.`
+        });
+      } else if (8 % ep !== 0) {
+        blockingErrors.push({
+          title: "Particionamiento MoE Incompatible",
+          message: `Mixtral 8x7B tiene 8 expertos por capa y requiere que EP = GPUs / TP (${ep}) divida exactamente a 8.`
+        });
+      }
+    }
+
+    // Warning: Pure TP (DP = 1) omits inter-DP Scatter in LLMSimulator
+    if (selectedModel !== "llama" && totalGpus > 1 && tp === totalGpus) {
+      warnings.push({
+        title: "DP = 1 (Tensor Parallelism Global)",
+        message: `Con TP = ${tp} igual al total de GPUs (${totalGpus}), todas las GPUs comparten réplica de datos (DP = 1): las capas densas iniciales (DeepSeek-V3 L0–L2) y la replicación previa reducen Scatter inter-DP a 0.`
       });
     }
 
@@ -776,6 +796,9 @@ document.addEventListener("DOMContentLoaded", () => {
           loadPacketsData(currentResultsSource, currentStagingFolder, offset, limit);
         }
       );
+      if (chkPacketsMsgView) {
+        packetFlightCanvas.setMessageView(chkPacketsMsgView.checked);
+      }
     }
   }
 
@@ -795,6 +818,23 @@ document.addEventListener("DOMContentLoaded", () => {
       scrubberPosEl: hybridScrubberPos,
       windowInfoEl: hybridWindowInfo,
       packetBadgeEl: hybridPacketBadge,
+      fetchMessagesWindowFn: async (startNs, endNs, iter, signal) => {
+        if (!currentStagingFolder) return { messages: [], total_in_window: 0 };
+        const it = iter || activeIteration;
+        try {
+          const fetchOpts = signal ? { signal } : {};
+          const res = await fetch(
+            `/api/results/messages_window?source=${currentResultsSource}&folder=${currentStagingFolder}&start_ns=${startNs}&end_ns=${endNs}&iteration=${it}&max_messages=1500`,
+            fetchOpts
+          );
+          if (!res.ok) return { messages: [], total_in_window: 0 };
+          return await res.json();
+        } catch (e) {
+          if (e.name === "AbortError") return null;
+          console.error("Error fetching messages_window:", e);
+          return { messages: [], total_in_window: 0 };
+        }
+      },
       fetchPacketsWindowFn: async (startNs, endNs, iter, signal) => {
         if (!currentStagingFolder) return { packets: [], total_in_window: 0 };
         const it = iter || activeIteration;
@@ -840,6 +880,9 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
     });
+    if (chkHybridMsgView && hybridSyncController) {
+      hybridSyncController.setMessageView(chkHybridMsgView.checked);
+    }
   }
 
   function updateIterationDropdown(numIters) {
@@ -905,6 +948,7 @@ document.addEventListener("DOMContentLoaded", () => {
     currentStagingFolder = folder;
 
     // Update banner UI
+    if (stagingBanner) stagingBanner.classList.remove("hidden");
     stagingFolderName.textContent = folder;
     if (source === "saved") {
       stagingBanner.classList.add("saved-mode");
@@ -925,7 +969,7 @@ document.addEventListener("DOMContentLoaded", () => {
       stagingSaveStatus.textContent = "(No guardada)";
       stagingSaveStatus.className = "staging-unsaved";
       btnSaveStaging.disabled = false;
-      btnSaveStaging.textContent = "Guardar";
+      btnSaveStaging.textContent = "Guardar Simulación";
       btnDiscardStaging.disabled = false;
       stagingCustomLabel.disabled = false;
       tab2Badge.textContent = "Staging";
@@ -1078,7 +1122,57 @@ document.addEventListener("DOMContentLoaded", () => {
     kpiTotalFlitsSub.textContent = `${s.total_flits.toLocaleString()} flits transmitidos`;
   }
 
+  function syncPacketsLimitLabel(isMsgView) {
+    if (packetsLimitLabel) {
+      packetsLimitLabel.textContent = isMsgView ? "Mensajes:" : "Paquetes:";
+    }
+  }
+
+  async function loadMessagesData(source, folder, offset, limit, regime = "custom") {
+    if (!folder) return;
+    syncPacketsLimitLabel(true);
+    const msgCap = Math.max(10, parseInt(limit, 10) || packetsLimit || 100);
+    let url = `/api/results/messages?source=${source}&folder=${folder}&offset=${offset}&max_messages=${msgCap}&regime=${regime}&iteration=${activeIteration}`;
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const mData = await res.json();
+        packetsOffset = mData.offset || 0;
+        packetsTotalCount = mData.total_messages || 0;
+
+        if (packetFlightCanvas) {
+          packetFlightCanvas.loadMessagesData(mData);
+        }
+
+        const count = mData.messages ? mData.messages.length : 0;
+        const endIdx = packetsOffset + count;
+        const totalPktsIter = mData.total_packets_in_iter || 0;
+        if (count === 0) {
+          packetsPageInfo.textContent = "Mostrando 0 mensajes";
+        } else if (packetsOffset > 0) {
+          packetsPageInfo.textContent = `Mostrando ${count.toLocaleString()} mensajes (${packetsOffset + 1}–${endIdx} de ${packetsTotalCount.toLocaleString()} · ${totalPktsIter.toLocaleString()} pkts reales en iteración)`;
+        } else {
+          packetsPageInfo.textContent = `Mostrando ${count.toLocaleString()} mensajes (${totalPktsIter.toLocaleString()} pkts reales en iteración)`;
+        }
+        packetsScrubberPos.textContent = `Msg #${packetsOffset + 1}`;
+
+        if (packetsTotalCount > msgCap) {
+          const ratio = packetsOffset / (packetsTotalCount - msgCap);
+          packetsScrubber.value = Math.round(ratio * 1000);
+        } else {
+          packetsScrubber.value = 0;
+        }
+      }
+    } catch (err) {
+      console.error("Error cargando messages:", err);
+    }
+  }
+
   async function loadPacketsData(source, folder, offset, limit, regime = null) {
+    if (chkPacketsMsgView && chkPacketsMsgView.checked) {
+      return loadMessagesData(source, folder, offset, limit, regime || "custom");
+    }
+    syncPacketsLimitLabel(false);
     let url = `/api/results/packets?source=${source}&folder=${folder}&offset=${offset}&limit=${limit}&iteration=${activeIteration}`;
     if (regime) {
       url += `&regime=${regime}`;
@@ -1258,6 +1352,27 @@ document.addEventListener("DOMContentLoaded", () => {
     loadPacketsData(currentResultsSource, currentStagingFolder, packetsOffset, packetsLimit);
   });
 
+  // Message-Level View Toggles (Backend Full-CSV Message Reconstruction)
+  if (chkPacketsMsgView) {
+    chkPacketsMsgView.addEventListener("change", () => {
+      syncPacketsLimitLabel(chkPacketsMsgView.checked);
+      if (packetFlightCanvas) {
+        packetFlightCanvas.setMessageView(chkPacketsMsgView.checked);
+      }
+      if (currentStagingFolder) {
+        loadPacketsData(currentResultsSource, currentStagingFolder, 0, packetsLimit);
+      }
+    });
+  }
+
+  if (chkHybridMsgView) {
+    chkHybridMsgView.addEventListener("change", () => {
+      if (hybridSyncController) {
+        hybridSyncController.setMessageView(chkHybridMsgView.checked);
+      }
+    });
+  }
+
   // Packets Scrubber Slider
   packetsScrubber.addEventListener("input", () => {
     if (packetsTotalCount > packetsLimit) {
@@ -1320,7 +1435,7 @@ document.addEventListener("DOMContentLoaded", () => {
         : err.message;
       alert(`Error al guardar la simulación:\n${detail}`);
       btnSaveStaging.disabled = false;
-      btnSaveStaging.textContent = "Guardar";
+      btnSaveStaging.textContent = "Guardar Simulación";
     }
   });
 
@@ -1973,7 +2088,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateTopologyMetaTags(d) {
     if (!topoMetaTags) return;
     const topo = (d.topology || "torus").toUpperCase();
-    const dims = d.net_dims ? `(${d.net_dims.replace(" ", "x")})` : "";
+    const dims = d.net_dims ? `(${String(d.net_dims).trim().replace(/\s+/g, "x")})` : "";
     const model = d.model || "mixtral";
     const gpus = d.num_gpus || 8;
     const totalPkts = d.total_packets || 0;
