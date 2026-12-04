@@ -30,6 +30,7 @@
 
 #include <iostream>
 #include <stack>
+#include <vector>
 
 #include "booksim.hpp"
 #include "outputset.hpp"
@@ -69,6 +70,7 @@ public:
   int  pri;
 
   int  hops;
+  std::vector<int> hop_cycles;
   bool watch;
   int  subnetwork;
   

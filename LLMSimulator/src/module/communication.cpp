@@ -4,7 +4,9 @@
 #include "common/assert.h"
 
 // --- INICIO CÓDIGO TFM: ORÁCULO DE BOOKSIM2 ---
+#include <algorithm>
 #include <map>
+#include <utility>
 #include <vector>
 #include <string>
 #include <unordered_set>
@@ -18,14 +20,17 @@ struct PendingPacket {
     int delta_cycle;
 };
 
+struct CommTraceSegment {
+    bool is_stall;
+    double duration_ns;
+};
+
 class BookSimCoSimManager {
 public:
     static std::map<std::string, int> calls_per_module;
     static std::map<std::string, double> cached_latency;
     static std::map<std::string, std::map<int, double>> cached_latency_per_gpu;
-    static std::map<std::string, std::map<int, double>> cached_pre_stall_per_gpu;
-    static std::map<std::string, std::map<int, double>> cached_active_comm_per_gpu;
-    static std::map<std::string, std::map<int, double>> cached_post_stall_per_gpu;
+    static std::map<std::string, std::map<int, std::vector<CommTraceSegment>>> cached_segments_per_gpu;
     static int total_injected;
     static int total_received;
     static bool initialized;
@@ -51,9 +56,7 @@ public:
 std::map<std::string, int> BookSimCoSimManager::calls_per_module;
 std::map<std::string, double> BookSimCoSimManager::cached_latency;
 std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_latency_per_gpu;
-std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_pre_stall_per_gpu;
-std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_active_comm_per_gpu;
-std::map<std::string, std::map<int, double>> BookSimCoSimManager::cached_post_stall_per_gpu;
+std::map<std::string, std::map<int, std::vector<CommTraceSegment>>> BookSimCoSimManager::cached_segments_per_gpu;
 int BookSimCoSimManager::total_injected = 0;
 int BookSimCoSimManager::total_received = 0;
 bool BookSimCoSimManager::initialized = false;
@@ -96,11 +99,12 @@ void run_moe_booksim_simulation(
   int cycles = 0;
   int total_injected = 0;
   int total_received = 0;
-  std::vector<int> first_tx_inj(total_num_device, -1);
-  std::vector<int> max_relative_tx_inj(total_num_device, -1);
-  std::vector<int> first_rx_arrival(total_num_device, -1);
   std::vector<int> max_relative_rx_atime(total_num_device, -1);
+  std::vector<int> max_relative_tx_inj(total_num_device, -1);
   std::vector<int> max_relative_tx_retire(total_num_device, -1);
+
+  // Per-GPU raw active packet intervals [ready_cycle, retire_cycle) for exact TX/RX segmentation
+  std::vector<std::vector<std::pair<int, int>>> gpu_active_intervals(total_num_device);
 
   BookSimPacketInfo pkt_info;
   while (total_received < total_packets_to_inject || total_injected < total_packets_to_inject) {
@@ -109,7 +113,6 @@ void run_moe_booksim_simulation(
       for (const auto& pkt : it->second) {
         BookSim_InjectPacket(pkt.src, pkt.dst, pkt.flits);
         total_injected++;
-        if (first_tx_inj[pkt.src] < 0) first_tx_inj[pkt.src] = cycles;
         if (cycles > max_relative_tx_inj[pkt.src]) max_relative_tx_inj[pkt.src] = cycles;
       }
     }
@@ -119,10 +122,24 @@ void run_moe_booksim_simulation(
 
     while (BookSim_CheckReceived(pkt_info)) {
       total_received++;
-      int rel_atime = cycles;
-      if (first_rx_arrival[pkt_info.dst] < 0) first_rx_arrival[pkt_info.dst] = rel_atime;
-      if (rel_atime > max_relative_rx_atime[pkt_info.dst]) max_relative_rx_atime[pkt_info.dst] = rel_atime;
-      if (rel_atime > max_relative_tx_retire[pkt_info.src]) max_relative_tx_retire[pkt_info.src] = rel_atime;
+      // _RetireFlit ran at BookSim2 _time = op_start_cycle + (cycles - 1) before ++_time
+      int rel_retire = std::max(0, cycles - 1);
+      int rel_ready = std::max(0, rel_retire - std::max(1, pkt_info.total_latency));
+      if (rel_retire <= rel_ready) {
+        rel_retire = rel_ready + 1;
+      }
+      if (pkt_info.src >= 0 && pkt_info.src < total_num_device) {
+        gpu_active_intervals[pkt_info.src].emplace_back(rel_ready, rel_retire);
+        if (rel_retire > max_relative_tx_retire[pkt_info.src]) {
+          max_relative_tx_retire[pkt_info.src] = rel_retire;
+        }
+      }
+      if (pkt_info.dst >= 0 && pkt_info.dst < total_num_device) {
+        gpu_active_intervals[pkt_info.dst].emplace_back(rel_ready, rel_retire);
+        if (rel_retire > max_relative_rx_atime[pkt_info.dst]) {
+          max_relative_rx_atime[pkt_info.dst] = rel_retire;
+        }
+      }
     }
 
     if (cycles > 10000000) {
@@ -131,65 +148,80 @@ void run_moe_booksim_simulation(
     }
   }
 
-  double op_latency_ns = cycles * 1.0;
+  int total_sim_cycles = (total_received > 0) ? std::max(0, cycles - 1) : cycles;
+  int barrier_end = total_sim_cycles;
+  for (int d = 0; d < total_num_device; d++) {
+    barrier_end = std::max(barrier_end, delta_t[d]);
+    barrier_end = std::max(barrier_end, max_relative_rx_atime[d]);
+    barrier_end = std::max(barrier_end, max_relative_tx_inj[d]);
+    barrier_end = std::max(barrier_end, max_relative_tx_retire[d]);
+  }
+
+  double op_latency_ns = barrier_end * 1.0;
   BookSimCoSimManager::cached_latency[layer_name] = op_latency_ns;
   BookSim_FinishOperation(t_min + op_latency_ns);
 
-  const bool is_deepep = (protocol == llm_system::CommProtocol::ONE_SIDED_DEEPEP);
-
+  // Compress exact per-GPU active TX/RX mask over [delta_t[d], target_end] into contiguous
+  // non-overlapping Blue (active network) and Red (NETWORK_STALL) segments.
   for (int d = 0; d < total_num_device; d++) {
-    double pre_stall_ns = 0.0;
-    double active_comm_ns = 0.0;
-    double post_stall_ns = 0.0;
+    int last_active = delta_t[d];
+    if (max_relative_rx_atime[d] > last_active) last_active = max_relative_rx_atime[d];
+    if (max_relative_tx_inj[d] > last_active) last_active = max_relative_tx_inj[d];
+    if (max_relative_tx_retire[d] > last_active) last_active = max_relative_tx_retire[d];
 
-    if (is_deepep) {
-      // One-Sided DeepEP: sender immediately issues Put into pre-allocated HBM3e EPBuffer.
-      // Incoming writes arriving before delta_t[d] overlap silently with local compute.
-      int tx_end = delta_t[d];
-      if (first_tx_inj[d] >= 0) {
-        tx_end = std::max(delta_t[d], std::max(max_relative_tx_inj[d], max_relative_tx_retire[d]));
+    int target_end = enforce_global_barrier ? std::max(barrier_end, last_active) : last_active;
+    if (target_end < delta_t[d]) target_end = delta_t[d];
+
+    // Clamp raw packet intervals [ready, retire) to GPU d's post-compute window [delta_t[d], target_end]
+    std::vector<std::pair<int, int>> clamped;
+    clamped.reserve(gpu_active_intervals[d].size());
+    for (const auto& iv : gpu_active_intervals[d]) {
+      int s = std::max(delta_t[d], iv.first);
+      int e = std::min(target_end, iv.second);
+      if (e > s) {
+        clamped.emplace_back(s, e);
       }
-      int rx_complete = (max_relative_rx_atime[d] > delta_t[d]) ? max_relative_rx_atime[d] : delta_t[d];
-      int target_end = enforce_global_barrier
-          ? std::max(cycles, std::max(tx_end, rx_complete))
-          : std::max(tx_end, rx_complete);
-
-      pre_stall_ns = 0.0;
-      active_comm_ns = std::max(0.0, static_cast<double>(tx_end - delta_t[d]));
-      post_stall_ns = std::max(0.0, static_cast<double>(target_end - tx_end));
-    } else {
-      // Two-Sided NCCL AllToAllv: synchronized stream/buffer handshake between sender & receiver.
-      int first_active = delta_t[d];
-      if (first_tx_inj[d] >= 0 && first_rx_arrival[d] >= 0) {
-        first_active = std::min(first_tx_inj[d], first_rx_arrival[d]);
-      } else if (first_tx_inj[d] >= 0) {
-        first_active = first_tx_inj[d];
-      } else if (first_rx_arrival[d] >= 0) {
-        first_active = first_rx_arrival[d];
-      }
-
-      int last_active = std::max(delta_t[d], first_active);
-      if (max_relative_rx_atime[d] > last_active) last_active = max_relative_rx_atime[d];
-      if (max_relative_tx_inj[d] > last_active) last_active = max_relative_tx_inj[d];
-      if (max_relative_tx_retire[d] > last_active) last_active = max_relative_tx_retire[d];
-
-      if (first_active > delta_t[d]) {
-        pre_stall_ns = static_cast<double>(first_active - delta_t[d]);
-      }
-      active_comm_ns = std::max(0.0, static_cast<double>(last_active - first_active));
-      post_stall_ns = 0.0;
     }
 
-    BookSimCoSimManager::cached_latency_per_gpu[layer_name][d] = pre_stall_ns + active_comm_ns + post_stall_ns;
-    BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][d] = pre_stall_ns;
-    BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][d] = active_comm_ns;
-    BookSimCoSimManager::cached_post_stall_per_gpu[layer_name][d] = post_stall_ns;
+    std::vector<std::pair<int, int>> merged;
+    if (!clamped.empty()) {
+      std::sort(clamped.begin(), clamped.end());
+      merged.push_back(clamped[0]);
+      for (size_t i = 1; i < clamped.size(); ++i) {
+        if (clamped[i].first <= merged.back().second) {
+          if (clamped[i].second > merged.back().second) {
+            merged.back().second = clamped[i].second;
+          }
+        } else {
+          merged.push_back(clamped[i]);
+        }
+      }
+    }
+
+    std::vector<CommTraceSegment> segments;
+    int cursor = delta_t[d];
+    for (const auto& active_iv : merged) {
+      if (active_iv.first > cursor) {
+        segments.push_back({true, static_cast<double>(active_iv.first - cursor)});
+      }
+      if (active_iv.second > active_iv.first) {
+        segments.push_back({false, static_cast<double>(active_iv.second - active_iv.first)});
+      }
+      cursor = active_iv.second;
+    }
+    if (target_end > cursor) {
+      segments.push_back({true, static_cast<double>(target_end - cursor)});
+    }
+
+    BookSimCoSimManager::cached_latency_per_gpu[layer_name][d] =
+        static_cast<double>(target_end - delta_t[d]);
+    BookSimCoSimManager::cached_segments_per_gpu[layer_name][d] = std::move(segments);
   }
 }
 
 /**
- * Applies pre-stall, active collective, and post-stall chronological intervals
- * to device->status.device_time and emits exact .trc trace records.
+ * Applies exact compressed active-network (Blue) and NETWORK_STALL (Red) segments
+ * to device->status.device_time and emits strictly contiguous .trc trace records.
  */
 void commit_gpu_comm_trace(
     llm_system::Device::Ptr device,
@@ -197,10 +229,8 @@ void commit_gpu_comm_trace(
     const std::string& layer_name,
     int total_num_device) {
   const int my_rank = device->device_total_rank;
-  const double pre_stall_ns = BookSimCoSimManager::cached_pre_stall_per_gpu[layer_name][my_rank];
-  const double active_comm_ns = BookSimCoSimManager::cached_active_comm_per_gpu[layer_name][my_rank];
-  const double post_stall_ns = BookSimCoSimManager::cached_post_stall_per_gpu[layer_name][my_rank];
-  const double network_latency_ns = pre_stall_ns + active_comm_ns + post_stall_ns;
+  const double network_latency_ns = BookSimCoSimManager::cached_latency_per_gpu[layer_name][my_rank];
+  const auto& segments = BookSimCoSimManager::cached_segments_per_gpu[layer_name][my_rank];
 
   if (ref_tensor->parallel_execution && !device->config.communication_hiding) {
     if (ref_tensor->isPerformHigh()) {
@@ -211,26 +241,15 @@ void commit_gpu_comm_trace(
   }
 
   time_ns curr_time = device->status.device_time;
+  const std::string stall_event_name = "NETWORK_STALL";
 
-  if (pre_stall_ns > 0.0) {
-    time_ns stall_end = curr_time + pre_stall_ns;
-    device->log_tfm_event(curr_time, stall_end, "NETWORK_STALL",
-                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(pre_stall_ns));
-    curr_time = stall_end;
-  }
-
-  if (active_comm_ns > 0.0) {
-    time_ns comm_end = curr_time + active_comm_ns;
-    device->log_tfm_event(curr_time, comm_end, layer_name,
-                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(active_comm_ns));
-    curr_time = comm_end;
-  }
-
-  if (post_stall_ns > 0.0) {
-    time_ns post_end = curr_time + post_stall_ns;
-    device->log_tfm_event(curr_time, post_end, "NETWORK_STALL",
-                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(post_stall_ns));
-    curr_time = post_end;
+  for (const auto& seg : segments) {
+    if (seg.duration_ns <= 0.0) continue;
+    time_ns seg_end = curr_time + seg.duration_ns;
+    const std::string& event_name = seg.is_stall ? stall_event_name : layer_name;
+    device->log_tfm_event(curr_time, seg_end, event_name,
+                          "ProcType:3|Comp_ns:0.000000|Mem_ns:" + std::to_string(seg.duration_ns));
+    curr_time = seg_end;
   }
 
   device->status.device_time = curr_time;
@@ -240,9 +259,7 @@ void commit_gpu_comm_trace(
     BookSimCoSimManager::calls_per_module[layer_name] = 0;
     BookSimCoSimManager::cached_latency.erase(layer_name);
     BookSimCoSimManager::cached_latency_per_gpu.erase(layer_name);
-    BookSimCoSimManager::cached_pre_stall_per_gpu.erase(layer_name);
-    BookSimCoSimManager::cached_active_comm_per_gpu.erase(layer_name);
-    BookSimCoSimManager::cached_post_stall_per_gpu.erase(layer_name);
+    BookSimCoSimManager::cached_segments_per_gpu.erase(layer_name);
     BookSimCoSimManager::total_injected = 0;
     BookSimCoSimManager::total_received = 0;
   }

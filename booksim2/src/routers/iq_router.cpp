@@ -357,6 +357,13 @@ void IQRouter::_InputQueuing( )
     Flit * const f = iter->second;
     assert(f);
 
+    if(f->head) {
+      int const cur_time = GetSimTime();
+      if(f->hop_cycles.empty() || f->hop_cycles.back() != cur_time) {
+        f->hop_cycles.push_back(cur_time);
+      }
+    }
+
     int const vc = f->vc;
     assert((vc >= 0) && (vc < _vcs));
 

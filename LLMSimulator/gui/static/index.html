@@ -502,8 +502,9 @@
 
         <div class="canvas-legend">
           <span class="legend-item"><i class="legend-dot dot-queue"></i> Cola NIC (Ready → Inyección)</span>
-          <span class="legend-item"><i class="legend-dot dot-flight"></i> Vuelo NoC (Inyección → Entrega)</span>
-          <span class="legend-hint">Pasa el cursor sobre un paquete para ver ID, capa, ruta y desglose de latencia.</span>
+          <span class="legend-item"><i class="legend-dot dot-flight"></i> Vuelo NoC (Inyección → Tránsito)</span>
+          <span class="legend-item"><i class="legend-dot dot-arrival"></i> Llegada / Entrega en Destino</span>
+          <span class="legend-hint">Pasa el cursor sobre un paquete o mensaje para ver ID, capa, ruta, interleaving de llegadas y desglose de latencia.</span>
         </div>
 
         <div class="canvas-wrapper">
@@ -558,6 +559,7 @@
           <span class="legend-item"><i class="legend-dot dot-stall"></i> Stall</span>
           <span class="legend-item"><i class="legend-dot dot-queue"></i> Cola NIC</span>
           <span class="legend-item"><i class="legend-dot dot-flight"></i> Vuelo NoC</span>
+          <span class="legend-item"><i class="legend-dot dot-arrival"></i> Llegada / Entrega en Destino</span>
           <span class="legend-hint">Panel 50/50 síncrono con scroll vertical virtualizado y crosshair X común.</span>
         </div>
 
@@ -750,6 +752,19 @@
 
     <!-- ==================== PESTAÑA 4: TOPOLOGÍA NOC Y ARQUITECTURA ==================== -->
     <section id="tab-topology" class="tab-pane">
+      <div class="topo-subviews-header">
+        <div class="subviews-nav" role="tablist" aria-label="Sub-vistas de Topología NoC">
+          <button id="btn-topo-subview-global" class="subview-btn active" data-topo-subview="global" type="button" role="tab" aria-selected="true">
+            Métricas Globales
+          </button>
+          <button id="btn-topo-subview-cycle" class="subview-btn" data-topo-subview="cycle" type="button" role="tab" aria-selected="false">
+            Métricas ciclo a ciclo
+          </button>
+        </div>
+      </div>
+
+      <!-- SUB-PESTAÑA 4.1: MÉTRICAS GLOBALES (INTACTA) -->
+      <div id="topo-subview-global">
       <div class="card topo-control-card">
         <div class="topo-toolbar">
           <div class="topo-toolbar-left">
@@ -955,6 +970,152 @@
           </div>
         </div>
       </div>
+      </div>
+
+      <!-- SUB-PESTAÑA 4.2: MÉTRICAS CICLO A CICLO -->
+      <div id="topo-subview-cycle" class="hidden">
+        <div class="card topo-control-card">
+          <div class="topo-toolbar">
+            <div class="topo-toolbar-left">
+              <span id="topo-cycle-sim-label" class="topo-target-badge">Sin simulación cargada</span>
+              <button id="btn-topo-cycle-load-active" class="btn-primary btn-sm" type="button">Cargar Simulación Activa</button>
+              <div class="topo-control-group">
+                <label for="topo-cycle-iter-select">Iteración:</label>
+                <select id="topo-cycle-iter-select" class="form-control select-sm">
+                  <option value="last">Última Iteración (Steady-State)</option>
+                  <option value="all">Simulación Completa</option>
+                </select>
+              </div>
+              <span id="topo-cycle-window-badge" class="badge badge-info hidden">Ventana dinámica</span>
+            </div>
+            <div class="topo-toolbar-right cycle-legend-strip" aria-label="Leyenda ciclo a ciclo">
+              <span class="cycle-legend-group">
+                <span class="cycle-legend-label">GPU:</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-compute"></span>Cómputo</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-network"></span>Red</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-stall"></span>Stall</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-idle"></span>Inactivo</span>
+              </span>
+              <span class="cycle-legend-sep">|</span>
+              <span class="cycle-legend-group">
+                <span class="cycle-legend-label">Paquetes:</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-pkt-queued"></span>Cola NIC</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-pkt-inflight"></span>En vuelo NoC</span>
+                <span class="cycle-legend-item"><span class="cycle-dot dot-pkt-stalled"></span>Retenido en Router</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card cycle-transport-card">
+          <div class="cycle-live-metrics">
+            <div class="cycle-clock-box">
+              <span id="cycle-current-display" class="cycle-clock-main mono">Ciclo: 0 / 0</span>
+              <span id="cycle-time-display" class="cycle-clock-sub mono">0 ns · 0.000 µs</span>
+            </div>
+            <div class="cycle-kpi-pills">
+              <span class="cycle-kpi-pill pill-queued" title="Paquetes creados esperando en cola del NIC (c_create <= C < c_inject)">
+                <span class="cycle-dot dot-pkt-queued"></span>
+                <span>Cola NIC:</span>
+                <strong id="cycle-kpi-queued" class="mono">0</strong>
+              </span>
+              <span class="cycle-kpi-pill pill-inflight" title="Paquetes en tránsito por enlaces físicos NoC (c_inject <= C < c_receive)">
+                <span class="cycle-dot dot-pkt-inflight"></span>
+                <span>En Vuelo:</span>
+                <strong id="cycle-kpi-inflight" class="mono">0</strong>
+              </span>
+              <span class="cycle-kpi-pill pill-stalled-router" title="Paquetes retenidos en routers intermedios por contención de créditos o arbitraje">
+                <span class="cycle-dot dot-pkt-stalled"></span>
+                <span>Contención Router:</span>
+                <strong id="cycle-kpi-stalled-router" class="mono">0</strong>
+              </span>
+              <span class="cycle-kpi-pill pill-compute" title="GPUs ejecutando cómputo en este ciclo">
+                <span class="cycle-dot dot-compute"></span>
+                <span>Cómputo:</span>
+                <strong id="cycle-kpi-gpu-compute" class="mono">0</strong>
+              </span>
+              <span class="cycle-kpi-pill pill-network" title="GPUs en operación colectiva de red en este ciclo">
+                <span class="cycle-dot dot-network"></span>
+                <span>Red:</span>
+                <strong id="cycle-kpi-gpu-network" class="mono">0</strong>
+              </span>
+              <span class="cycle-kpi-pill pill-stall" title="GPUs bloqueadas en Stall/Barrera en este ciclo">
+                <span class="cycle-dot dot-stall"></span>
+                <span>Stall:</span>
+                <strong id="cycle-kpi-gpu-stall" class="mono">0</strong>
+              </span>
+            </div>
+          </div>
+
+          <div class="cycle-controls-row">
+            <div class="cycle-transport-btns" role="group" aria-label="Controles de reproducción ciclo a ciclo">
+              <button id="btn-cycle-jump-back" class="btn-outline btn-sm mono" type="button" title="Retroceder 500 ciclos">⏮ -500c</button>
+              <button id="btn-cycle-reverse" class="btn-outline btn-sm" type="button" title="Reproducir hacia atrás">◀ Reverse</button>
+              <button id="btn-cycle-play" class="btn-primary btn-sm" type="button" title="Reproducir hacia adelante">▶ Play</button>
+              <button id="btn-cycle-pause" class="btn-outline btn-sm" type="button" title="Pausar reproducción" disabled>⏸ Pause</button>
+              <button id="btn-cycle-stop" class="btn-outline btn-sm" type="button" title="Detener y volver al ciclo 0">⏹ Stop</button>
+              <button id="btn-cycle-jump-fwd" class="btn-outline btn-sm mono" type="button" title="Avanzar 500 ciclos">+500c ⏭</button>
+              <div class="cycle-speed-box" title="Velocidad de avance/retroceso en ciclos por segundo">
+                <label for="cycle-play-speed">Velocidad:</label>
+                <select id="cycle-play-speed" class="form-control select-sm cycle-speed-select mono" aria-label="Velocidad de reproducción ciclo a ciclo">
+                  <option value="1000">1 c/s</option>
+                  <option value="500">2 c/s</option>
+                  <option value="200">5 c/s</option>
+                  <option value="100" selected>10 c/s</option>
+                  <option value="50">20 c/s</option>
+                  <option value="20">50 c/s</option>
+                  <option value="10">100 c/s</option>
+                </select>
+              </div>
+            </div>
+            <div class="cycle-slider-wrap">
+              <input id="cycle-slider" type="range" min="0" max="0" step="1" value="0" class="slider-control cycle-range-slider" aria-label="Selector de ciclo de simulación" />
+              <div class="cycle-jump-box" title="Saltar directamente a un ciclo exacto">
+                <label for="cycle-jump-input">Ir a:</label>
+                <input id="cycle-jump-input" type="number" class="form-control cycle-jump-num mono" min="0" max="0" value="0" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="topo-main-grid topo-cycle-main-grid">
+          <div class="card topo-cycle-canvas-card">
+            <div class="topo-canvas-header">
+              <div class="card-header-left">
+                <h3 id="topo-cycle-graph-title">Reproducción Topológica Ciclo a Ciclo</h3>
+                <span id="topo-cycle-graph-sub" class="section-hint">Haz clic sobre cualquier GPU o bolita de paquete para fijar su seguimiento en vivo en el Inspector Lateral.</span>
+              </div>
+              <div id="topo-cycle-meta-tags" class="topo-meta-tags"></div>
+            </div>
+            <div class="topo-canvas-body">
+              <div class="topology-canvas-wrapper topology-cycle-wrapper">
+                <canvas id="topology-cycle-canvas"></canvas>
+                <div id="topology-cycle-tooltip" class="timeline-tooltip hidden"></div>
+                <div id="topo-cycle-empty-notice" class="cycle-empty-overlay hidden">
+                  <div class="cycle-empty-box">
+                    <strong>Sin simulación cargada para reproducción ciclo a ciclo</strong>
+                    <p>Ejecuta una simulación en la <em>Pestaña 1</em> o abre una simulación guardada desde el <em>Historial (Pestaña 3)</em> para inspeccionar el tráfico NoC ciclo a ciclo.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="topo-cycle-inspector-card" class="card topo-inspector-card topo-cycle-inspector-card">
+            <div class="card-header">
+              <div class="card-header-left">
+                <h2 id="cycle-inspector-title">Inspector en Vivo</h2>
+              </div>
+              <span id="cycle-inspector-badge" class="badge badge-neutral">Sin selección</span>
+            </div>
+            <div id="cycle-inspector-content" class="node-inspector-content">
+              <div class="inspector-prompt">
+                <p><strong>Seguimiento continuo (Click-to-Pin):</strong> haz clic sobre cualquier <em>GPU</em> o <em>bolita de paquete</em> (amarilla o azul) en el grafo para fijar su ficha microarquitectónica y ver cómo evoluciona ciclo a ciclo al usar Play o el slider.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -1001,6 +1162,7 @@
 
   <script src="/timeline_canvas.js"></script>
   <script src="/topology_canvas.js"></script>
+  <script src="/topology_cycle_canvas.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

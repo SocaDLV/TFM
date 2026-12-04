@@ -63,8 +63,14 @@ public:
                 pkt.op_end_ns = op_end_ns;
                 int rel_ctime = pkt.ctime - op_start_cycle;
                 int rel_itime = pkt.itime - op_start_cycle;
+                int rel_head_atime = pkt.head_atime - op_start_cycle;
                 int rel_atime = pkt.atime - op_start_cycle;
-                // Formato de exportación: PID,Source,Dest,Creation_Cycle,Inject_Cycle,Receive_Cycle,Total_Latency,Network_Latency,Queueing_Delay,Num_Flits,Size_Bytes,Avg_Flit_Latency,Throughput,Op_Type,Op_Idx,Op_Start_NS,Op_End_NS
+                std::ostringstream hop_ss;
+                for (size_t hi = 0; hi < pkt.hop_cycles.size(); ++hi) {
+                    if (hi > 0) hop_ss << ";";
+                    hop_ss << (pkt.hop_cycles[hi] - op_start_cycle);
+                }
+                // Formato de exportación: PID,Source,Dest,Creation_Cycle,Inject_Cycle,Receive_Cycle,Total_Latency,Network_Latency,Queueing_Delay,Num_Flits,Size_Bytes,Avg_Flit_Latency,Throughput,Op_Type,Op_Idx,Op_Start_NS,Op_End_NS,Hop_Cycles,Head_Receive_Cycle
                 std::cout << "[TRACK_PID] " << pkt.pid << "," << pkt.src << "," << pkt.dst << "," 
                           << rel_ctime << "," << rel_itime << "," << rel_atime << "," 
                           << pkt.total_latency << "," << pkt.network_latency << "," << pkt.queueing_delay << ","
@@ -72,7 +78,8 @@ public:
                           << std::fixed << std::setprecision(4)
                           << pkt.avg_flit_lat << "," << pkt.throughput << ","
                           << pkt.op_type << "," << pkt.op_idx << ","
-                          << pkt.op_start_ns << "," << pkt.op_end_ns << std::endl;
+                          << pkt.op_start_ns << "," << pkt.op_end_ns << ","
+                          << hop_ss.str() << "," << rel_head_atime << std::endl;
             }
         }
         current_op_packets.clear();
@@ -134,6 +141,7 @@ public:
             int dst = dest;
             int ctime = head ? head->ctime : f->ctime;
             int itime = head ? head->itime : f->itime;
+            int head_atime = (head && head->atime >= 0) ? head->atime : _time;
             int atime = _time; // Llegada del tail flit
             int total_latency = atime - ctime;
             int network_latency = atime - itime;
@@ -156,6 +164,7 @@ public:
             pkt.dst = dst;
             pkt.ctime = ctime;
             pkt.itime = itime;
+            pkt.head_atime = head_atime;
             pkt.atime = atime;
             pkt.total_latency = total_latency;
             pkt.network_latency = network_latency;
@@ -168,6 +177,9 @@ public:
             pkt.op_idx = current_op_idx;
             pkt.op_start_ns = current_op_start_ns;
             pkt.op_end_ns = 0.0;
+            if (head) {
+                pkt.hop_cycles = head->hop_cycles;
+            }
 
             arrived_packets.push(pkt);
             current_op_packets.push_back(pkt);

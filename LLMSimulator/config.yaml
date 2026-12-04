@@ -3,7 +3,7 @@ model:
 
 system:
   gpu_gen: B100
-  comm_protocol: one_sided_deepep
+  comm_protocol: two_sided_nccl
   nvlink_gen: 5
   infiniband_gen: 800
   num_node: 1
@@ -45,5 +45,5 @@ simulation:
 log:
   print_log: on
   export_gantt: off
-  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf36_bs32_20261203_211758/
-  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf36_bs32_20261203_211758/gantt/
+  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf18_bs32_20261204_210116/
+  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf18_bs32_20261204_210116/gantt/

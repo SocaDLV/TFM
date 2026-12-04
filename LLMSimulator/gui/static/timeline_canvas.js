@@ -47,6 +47,8 @@ function getCanvasTheme() {
       subOpDash: "rgba(255, 255, 255, 0.4)",
       queueFill: "#e67e22",
       flightFill: "#0284c7",
+      arrivalFill: "#1e3a8a",
+      arrivalStroke: "#172554",
       phaseScatter: "rgba(56, 189, 248, 0.06)",
       phaseGather: "rgba(37, 99, 235, 0.06)",
       phaseAllreduce: "rgba(168, 85, 247, 0.06)",
@@ -97,6 +99,8 @@ function getCanvasTheme() {
     subOpDash: "rgba(15, 23, 42, 0.25)",
     queueFill: "#d97706",
     flightFill: "#0284c7",
+    arrivalFill: "#1e3a8a",
+    arrivalStroke: "#172554",
     phaseScatter: "rgba(14, 165, 233, 0.08)",
     phaseGather: "rgba(37, 99, 235, 0.08)",
     phaseAllreduce: "rgba(147, 51, 234, 0.08)",
@@ -202,6 +206,18 @@ function buildMessageTooltipHtml(msg, clkNs = 1.0) {
   const maxQ = Number(msg.max_queueing_cycles || 0);
   const avgNet = Number(msg.avg_network_cycles || 0);
   const maxNet = Number(msg.max_network_cycles || 0);
+  const arrIvs = msg.arrival_intervals || [];
+  const firstArrNs = msg.first_arrival_ns != null ? msg.first_arrival_ns : (arrIvs.length > 0 ? arrIvs[0][1] : msg.msg_end_ns);
+  const firstArrFmt = formatSimUnit(Number(firstArrNs) * clkNs);
+  const arrBursts = msg.arrival_bursts != null ? msg.arrival_bursts : arrIvs.length;
+  const avgDelivSpan = msg.avg_delivery_span_cycles != null ? Number(msg.avg_delivery_span_cycles) : null;
+  const avgDelivRate = msg.avg_delivery_rate_fpc != null ? Number(msg.avg_delivery_rate_fpc) : null;
+  const srcTag = msg.head_rx_source === "exact"
+    ? "Exacto"
+    : (msg.head_rx_source === "hop_cycles" ? "vía Hop_Cycles" : "Nominal");
+  const delivRowHtml = avgDelivSpan != null
+    ? `<div class="tooltip-row"><span style="color:#1e3a8a;font-weight:600;">Dispersión Head→Tail (${srcTag}):</span> <strong>${avgDelivSpan.toFixed(1)} c media · ${avgDelivRate != null ? avgDelivRate.toFixed(2) + " flits/c" : ""}</strong></div>`
+    : "";
 
   return `
     <div class="tooltip-header">
@@ -214,7 +230,9 @@ function buildMessageTooltipHtml(msg, clkNs = 1.0) {
       <hr class="tooltip-divider">
       <div class="tooltip-row"><span>Creación Mensaje:</span> <code>${startFmt}</code></div>
       <div class="tooltip-row"><span>Primera Inyección:</span> <code>${injFmt}</code></div>
-      <div class="tooltip-row"><span>Última Recepción:</span> <code>${endFmt}</code></div>
+      <div class="tooltip-row"><span style="color:#1e3a8a;font-weight:700;">Llegadas en GPU ${msg.dst}:</span> <code>${firstArrFmt} → ${endFmt}</code></div>
+      <div class="tooltip-row"><span style="color:#1e3a8a;font-weight:600;">Ráfagas de Entrega (Interleaving):</span> <strong>${arrBursts} ventana${arrBursts !== 1 ? "s" : ""} (${Number(msg.num_packets).toLocaleString()} pkts)</strong></div>
+      ${delivRowHtml}
       <hr class="tooltip-divider">
       <div class="tooltip-row"><span>Duración Total:</span> <strong class="highlight-val">${totFmt}</strong></div>
       <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">En Vuelo Activo (Azul):</span> <strong>${fltFmt}</strong></div>
@@ -947,6 +965,22 @@ class PacketFlightCanvas {
     const queueNs = pkt.queue_delay_cycles * clkNs;
     const flightNs = pkt.flight_cycles * clkNs;
     const totalNs = pkt.total_latency_cycles * clkNs;
+    const flitsN = pkt.flits || 9;
+    const arrivalStartC = pkt.head_receive_cycle != null
+      ? Math.max(pkt.inject_cycle, Math.min(pkt.receive_cycle, pkt.head_receive_cycle))
+      : Math.max(pkt.inject_cycle, pkt.receive_cycle - Math.min(flitsN - 1, Math.max(0, pkt.receive_cycle - pkt.inject_cycle)));
+    const deliverySpan = pkt.delivery_span_cycles != null
+      ? Math.max(1, Math.round(pkt.delivery_span_cycles))
+      : Math.max(1, Math.round(pkt.receive_cycle - arrivalStartC + 1));
+    const deliveryRate = pkt.delivery_rate_fpc != null
+      ? Number(pkt.delivery_rate_fpc)
+      : (flitsN / Math.max(1, deliverySpan));
+    const srcLabel = pkt.head_rx_source === "exact"
+      ? "Exacto"
+      : (pkt.head_rx_source === "hop_cycles" ? "vía Hop_Cycles" : "Nominal");
+    const interleaveTag = deliverySpan > flitsN
+      ? ` · ⚡ Interleaving VC (${(deliverySpan / flitsN).toFixed(1)}×)`
+      : "";
 
     this.tooltip.innerHTML = `
       <div class="tooltip-header">
@@ -955,15 +989,16 @@ class PacketFlightCanvas {
       </div>
       <div class="tooltip-body">
         <div class="tooltip-row"><span>Operación / Tipo:</span> <strong>${pkt.op_type || 'Colectiva MoE'}</strong></div>
-        <div class="tooltip-row"><span>Flits Totales:</span> <strong>${pkt.flits} flits</strong></div>
+        <div class="tooltip-row"><span>Flits Totales:</span> <strong>${flitsN} flits</strong></div>
         <hr class="tooltip-divider">
         <div class="tooltip-row"><span style="color:var(--warning);font-weight:600;">Retardo en Cola:</span> <strong>${pkt.queue_delay_cycles.toLocaleString()} c (${formatTimeNs(queueNs)})</strong></div>
         <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">Vuelo NoC (Travesía):</span> <strong>${pkt.flight_cycles.toLocaleString()} c (${formatTimeNs(flightNs)})</strong></div>
+        <div class="tooltip-row"><span style="color:#1e3a8a;font-weight:700;">Entrega en Destino (${srcLabel}):</span> <strong>${Math.round(arrivalStartC).toLocaleString()} → ${pkt.receive_cycle.toLocaleString()} c (${deliverySpan} c · ${deliveryRate.toFixed(2)} f/c${interleaveTag})</strong></div>
         <div class="tooltip-row"><span>Latencia de Paquete:</span> <strong class="highlight-val">${pkt.total_latency_cycles.toLocaleString()} c (${formatTimeNs(totalNs)})</strong></div>
         <hr class="tooltip-divider">
         <div class="tooltip-row"><span>Ciclo Creación:</span> <code>${pkt.creation_cycle.toLocaleString()}</code></div>
         <div class="tooltip-row"><span>Ciclo Inyección:</span> <code>${pkt.inject_cycle.toLocaleString()}</code></div>
-        <div class="tooltip-row"><span>Ciclo Recepción:</span> <code>${pkt.receive_cycle.toLocaleString()}</code></div>
+        <div class="tooltip-row"><span>Ciclo Head / Tail en Destino:</span> <code>${Math.round(arrivalStartC).toLocaleString()} / ${pkt.receive_cycle.toLocaleString()}</code></div>
       </div>
     `;
 
@@ -1120,6 +1155,21 @@ class PacketFlightCanvas {
           const wIv = Math.max(1.5, xe - xi);
           ctx.fillRect(xi, barY, Math.min(wIv, Math.max(1.5, (xStart + totalW) - xi)), barH);
         });
+
+        // Overlay Dark Blue intervals: exact constituent packet arrival windows at destination GPU
+        const arrIvs = (m.arrival_intervals && m.arrival_intervals.length > 0)
+          ? m.arrival_intervals
+          : [[Math.max(m.msg_first_inject_ns, m.msg_end_ns - 2), m.msg_end_ns]];
+        arrIvs.forEach(([arrStart, arrEnd]) => {
+          const xa = this.marginLeft + ((arrStart - startCycle) / cycleSpan) * plotWidth;
+          const xb = this.marginLeft + ((arrEnd - startCycle) / cycleSpan) * plotWidth;
+          const wArr = Math.max(2.2, xb - xa);
+          const xDraw = Math.max(xStart, xb - wArr);
+          ctx.fillStyle = t.arrivalFill;
+          ctx.fillRect(xDraw, barY, wArr, barH);
+          ctx.fillStyle = t.arrivalStroke;
+          ctx.fillRect(Math.max(xStart, xb - 1.2), barY, 1.4, barH);
+        });
         ctx.restore();
       });
     } else {
@@ -1160,12 +1210,27 @@ class PacketFlightCanvas {
         ctx.fillStyle = t.queueFill;
         ctx.fillRect(xCreate, barY, queueW, barH);
 
-        // Segment 2: NoC Flight Time (Blue)
+        // Segment 2: NoC Flight Time (Medium Blue) + Segment 3: Arrival/Delivery at Dest (Dark Blue)
         const xReceive = this.marginLeft + ((p.receive_cycle - startCycle) / cycleSpan) * plotWidth;
+        const flitsN = p.flits || 9;
+        const arrivalStartC = p.head_receive_cycle != null
+          ? Math.max(p.inject_cycle, Math.min(p.receive_cycle, p.head_receive_cycle))
+          : Math.max(p.inject_cycle, p.receive_cycle - Math.min(flitsN - 1, Math.max(0, p.receive_cycle - p.inject_cycle)));
+        const xArrival = this.marginLeft + ((arrivalStartC - startCycle) / cycleSpan) * plotWidth;
         const flightW = Math.max(1, xReceive - xInject);
 
         ctx.fillStyle = t.flightFill;
         ctx.fillRect(xInject, barY, flightW, barH);
+
+        const rawArrW = xReceive - xArrival;
+        const arrW = Math.max(2.5, rawArrW);
+        const xArrDraw = Math.max(xInject, xReceive - arrW);
+        ctx.fillStyle = t.arrivalFill;
+        ctx.fillRect(xArrDraw, barY, Math.min(arrW, Math.max(2.5, xReceive - xArrDraw)), barH);
+
+        // Crisp vertical arrival tick at c_receive
+        ctx.fillStyle = t.arrivalStroke;
+        ctx.fillRect(Math.max(xInject, xReceive - 1.2), barY, 1.5, barH);
         ctx.restore();
       });
     }
@@ -1524,6 +1589,21 @@ class HybridPacketCanvas {
           ctx.fillRect(xi, y + 3, wIv, barH);
         });
 
+        // Overlay Dark Blue arrival intervals for constituent packets retiring at destination GPU
+        const arrIvs = (m.arrival_intervals && m.arrival_intervals.length > 0)
+          ? m.arrival_intervals
+          : [[Math.max(m.msg_first_inject_ns, m.msg_end_ns - 2), m.msg_end_ns]];
+        arrIvs.forEach(([arrStart, arrEnd]) => {
+          const xa = this.marginLeft + ((arrStart - this.viewStartNs) / span) * plotWidth;
+          const xb = this.marginLeft + ((arrEnd - this.viewStartNs) / span) * plotWidth;
+          const wArr = Math.max(2.5, xb - xa);
+          const xDraw = Math.max(xStart, xb - wArr);
+          ctx.fillStyle = tTheme.arrivalFill;
+          ctx.fillRect(xDraw, y + 3, wArr, barH);
+          ctx.fillStyle = tTheme.arrivalStroke;
+          ctx.fillRect(Math.max(xStart, xb - 1.2), y + 3, 1.5, barH);
+        });
+
         ctx.restore();
       }
     } else {
@@ -1547,6 +1627,11 @@ class HybridPacketCanvas {
         ctx.textBaseline = "middle";
         ctx.fillText(`#${p.pid} G${p.src}->G${p.dst}`, this.marginLeft - 6, y + this.ROW_HEIGHT / 2);
 
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(this.marginLeft, y, plotWidth, this.ROW_HEIGHT);
+        ctx.clip();
+
         // Segment 1: Queueing Delay in orange
         const xStart = this.marginLeft + ((p.pkt_start_ns - this.viewStartNs) / span) * plotWidth;
         const xInject = this.marginLeft + ((p.pkt_inject_ns - this.viewStartNs) / span) * plotWidth;
@@ -1555,12 +1640,25 @@ class HybridPacketCanvas {
         ctx.fillStyle = tTheme.queueFill;
         ctx.fillRect(xStart, y + 3, queueW, barH);
 
-        // Segment 2: NoC Flight in blue
+        // Segment 2: NoC Flight in medium blue + Segment 3: Arrival/Delivery in dark blue
         const xEnd = this.marginLeft + ((p.pkt_end_ns - this.viewStartNs) / span) * plotWidth;
         const flightW = Math.max(3, xEnd - xInject);
-
         ctx.fillStyle = tTheme.flightFill;
         ctx.fillRect(xInject, y + 3, flightW, barH);
+
+        const flitsN = p.flits || 9;
+        const arrStartNs = p.pkt_head_rx_ns != null
+          ? Math.max(p.pkt_inject_ns, Math.min(p.pkt_end_ns, p.pkt_head_rx_ns))
+          : Math.max(p.pkt_inject_ns, p.pkt_end_ns - Math.min(flitsN - 1, Math.max(0, p.pkt_end_ns - p.pkt_inject_ns)));
+        const xArrival = this.marginLeft + ((arrStartNs - this.viewStartNs) / span) * plotWidth;
+        const arrW = Math.max(2.5, xEnd - xArrival);
+        const xArrDraw = Math.max(xInject, xEnd - arrW);
+        ctx.fillStyle = tTheme.arrivalFill;
+        ctx.fillRect(xArrDraw, y + 3, Math.min(arrW, Math.max(2.5, xEnd - xArrDraw)), barH);
+
+        ctx.fillStyle = tTheme.arrivalStroke;
+        ctx.fillRect(Math.max(xInject, xEnd - 1.2), y + 3, 1.5, barH);
+        ctx.restore();
       }
     }
 
@@ -1606,7 +1704,23 @@ class HybridPacketCanvas {
       const queueC = pkt.queue_delay_cycles;
       const flightC = pkt.flight_cycles;
       const totalC = pkt.total_latency_cycles;
-      const bytes = pkt.size_bytes != null ? pkt.size_bytes : ((pkt.flits || 9) * 32);
+      const flitsN = pkt.flits || 9;
+      const bytes = pkt.size_bytes != null ? pkt.size_bytes : (flitsN * 32);
+      const arrStartNs = pkt.pkt_head_rx_ns != null
+        ? Math.max(pkt.pkt_inject_ns, Math.min(pkt.pkt_end_ns, pkt.pkt_head_rx_ns))
+        : Math.max(pkt.pkt_inject_ns, pkt.pkt_end_ns - Math.min(flitsN - 1, Math.max(0, pkt.pkt_end_ns - pkt.pkt_inject_ns)));
+      const deliverySpan = pkt.delivery_span_cycles != null
+        ? Math.max(1, Math.round(pkt.delivery_span_cycles))
+        : Math.max(1, Math.round(pkt.pkt_end_ns - arrStartNs + 1));
+      const deliveryRate = pkt.delivery_rate_fpc != null
+        ? Number(pkt.delivery_rate_fpc)
+        : (flitsN / Math.max(1, deliverySpan));
+      const srcLabel = pkt.head_rx_source === "exact"
+        ? "Exacto"
+        : (pkt.head_rx_source === "hop_cycles" ? "vía Hop_Cycles" : "Nominal");
+      const interleaveTag = deliverySpan > flitsN
+        ? ` · ⚡ Interleaving VC (${(deliverySpan / flitsN).toFixed(1)}×)`
+        : "";
 
       this.tooltip.innerHTML = `
         <div class="tooltip-header">
@@ -1615,15 +1729,16 @@ class HybridPacketCanvas {
         </div>
         <div class="tooltip-body">
           <div class="tooltip-row"><span>Operación / Tipo:</span> <strong>${pkt.op_type} Nº${pkt.op_idx || 1}</strong></div>
-          <div class="tooltip-row"><span>Carga Útil:</span> <strong>${pkt.flits} flits (${formatByteSize(bytes)})</strong></div>
+          <div class="tooltip-row"><span>Carga Útil:</span> <strong>${flitsN} flits (${formatByteSize(bytes)})</strong></div>
           <hr class="tooltip-divider">
           <div class="tooltip-row"><span style="color:var(--warning);font-weight:600;">Retardo en Cola NIC:</span> <strong>${Math.round(queueC).toLocaleString()} c (${formatSimUnit(queueC)})</strong></div>
           <div class="tooltip-row"><span style="color:var(--accent);font-weight:600;">Vuelo NoC (Travesía):</span> <strong>${Math.round(flightC).toLocaleString()} c (${formatSimUnit(flightC)})</strong></div>
+          <div class="tooltip-row"><span style="color:#1e3a8a;font-weight:700;">Entrega en Destino (${srcLabel}):</span> <strong>${formatSimUnit(arrStartNs)} → ${formatSimUnit(pkt.pkt_end_ns)} (${deliverySpan} c · ${deliveryRate.toFixed(2)} f/c${interleaveTag})</strong></div>
           <div class="tooltip-row"><span>Latencia de Paquete:</span> <strong class="highlight-val">${Math.round(totalC).toLocaleString()} c (${formatSimUnit(totalC)})</strong></div>
           <hr class="tooltip-divider">
           <div class="tooltip-row"><span>Ciclo / T Creación:</span> <code>${formatSimUnit(pkt.pkt_start_ns)}</code></div>
           <div class="tooltip-row"><span>Ciclo / T Inyección:</span> <code>${formatSimUnit(pkt.pkt_inject_ns)}</code></div>
-          <div class="tooltip-row"><span>Ciclo / T Recepción:</span> <code>${formatSimUnit(pkt.pkt_end_ns)}</code></div>
+          <div class="tooltip-row"><span>Ciclo / T Head / Tail Destino:</span> <code>${formatSimUnit(arrStartNs)} / ${formatSimUnit(pkt.pkt_end_ns)}</code></div>
         </div>
       `;
     }

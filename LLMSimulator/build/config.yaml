@@ -3,15 +3,15 @@ model:
 
 system:
   gpu_gen: B100
-  comm_protocol: one_sided_deepep
+  comm_protocol: two_sided_nccl
   nvlink_gen: 5
   infiniband_gen: 800
   num_node: 1
-  num_device: 16
+  num_device: 8
   processor_type: GPU
   distribution:
-    expert_tensor_degree: 2
-    none_expert_tensor_degree: 2
+    expert_tensor_degree: 1
+    none_expert_tensor_degree: 1
   optimization:
     parallel_execution: off
     hetero_subbatch: off
@@ -37,7 +37,7 @@ simulation:
   output_len: 2
   precision_byte: 1
   skewness: 0.0
-  iter: 2
+  iter: 1
   injection_rate: 0
   exit_out_of_memory: off
   mem_cap_limit: off
@@ -45,5 +45,5 @@ simulation:
 log:
   print_log: on
   export_gantt: off
-  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_4x4dev_mesh_tp2_bs32_20261202_202404/
-  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_4x4dev_mesh_tp2_bs32_20261202_202404/gantt/
+  output_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf9_bs32_20261204_203935/
+  gantt_directory: /home/igilolt/Escritorio/TFM/LLMSimulator/build/tmp_staging/mixtral_8dev_torus_vct_buf9_bs32_20261204_203935/gantt/

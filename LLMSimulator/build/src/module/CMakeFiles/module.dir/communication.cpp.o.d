@@ -242,4 +242,5 @@ src/module/CMakeFiles/module.dir/communication.cpp.o: \
  /home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/cluster.h \
  /home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/node.h \
  /home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/stat.h \
+ /usr/include/c++/15/utility /usr/include/c++/15/bits/stl_relops.h \
  /home/igilolt/Escritorio/TFM/LLMSimulator/../booksim2/src/booksim_api.hpp

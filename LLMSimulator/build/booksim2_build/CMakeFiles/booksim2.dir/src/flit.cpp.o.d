@@ -148,7 +148,10 @@ booksim2_build/CMakeFiles/booksim2.dir/src/flit.cpp.o: \
  /usr/include/c++/15/bits/istream.tcc /usr/include/c++/15/stack \
  /usr/include/c++/15/deque /usr/include/c++/15/bits/stl_uninitialized.h \
  /usr/include/c++/15/bits/stl_deque.h /usr/include/c++/15/bits/deque.tcc \
- /usr/include/c++/15/bits/stl_stack.h \
+ /usr/include/c++/15/bits/stl_stack.h /usr/include/c++/15/vector \
+ /usr/include/c++/15/bits/stl_vector.h \
+ /usr/include/c++/15/bits/stl_bvector.h \
+ /usr/include/c++/15/bits/vector.tcc \
  /home/igilolt/Escritorio/TFM/booksim2/src/outputset.hpp \
  /usr/include/c++/15/set /usr/include/c++/15/bits/stl_tree.h \
  /usr/include/c++/15/ext/aligned_buffer.h \

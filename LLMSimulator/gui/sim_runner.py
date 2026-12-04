@@ -539,7 +539,7 @@ log:
                 csv_file.write(
                     "PID,Source,Dest,Creation_Cycle,Inject_Cycle,Receive_Cycle,Total_Latency,"
                     "Network_Latency,Queueing_Delay,Num_Flits,Size_Bytes,Avg_Flit_Latency,"
-                    "Throughput,Op_Type,Op_Idx,Op_Start_NS,Op_End_NS\n"
+                    "Throughput,Op_Type,Op_Idx,Op_Start_NS,Op_End_NS,Hop_Cycles,Head_Receive_Cycle\n"
                 )
 
             log_file = open(log_file_path, "w", encoding="utf-8")

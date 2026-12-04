@@ -26,6 +26,7 @@ from gui.trace_parser import (
     get_message_tracking_data,
     get_messages_in_time_window,
     get_topology_traffic_data,
+    get_topology_cycle_playback_data,
     invalidate_simulation_cache,
     SAFE_MAX_PACKETS,
     SAFE_MAX_MESSAGES
@@ -403,6 +404,42 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"source": source, "folder": target_dir.name, **topo_data})
             except Exception as e:
                 self._send_error(500, f"Error al extraer datos topológicos y tráfico NoC: {e}")
+            return
+
+        if path == "/api/results/topology_cycle_playback":
+            source = query.get("source", ["staging"])[0]
+            folder_name = query.get("folder", [None])[0]
+            iteration = query.get("iteration", ["last"])[0]
+
+            window_start = None
+            window_end = None
+            if "window_start" in query:
+                try:
+                    window_start = int(float(query["window_start"][0]))
+                except ValueError:
+                    window_start = None
+            if "window_end" in query:
+                try:
+                    window_end = int(float(query["window_end"][0]))
+                except ValueError:
+                    window_end = None
+
+            target_dir = self._resolve_simulation_dir(source, folder_name)
+            if not target_dir:
+                self._send_error(404, f"Simulación no encontrada en {source}: {folder_name or '(activa)'}")
+                return
+
+            try:
+                playback_data = get_topology_cycle_playback_data(
+                    target_dir,
+                    iteration=iteration,
+                    window_start=window_start,
+                    window_end=window_end,
+                )
+                self._send_json(200, {"source": source, "folder": target_dir.name, **playback_data})
+            except Exception as e:
+                traceback.print_exc()
+                self._send_error(500, f"Error al generar reproducción ciclo a ciclo NoC: {e}")
             return
 
         # ---------------------------------------------------------------------

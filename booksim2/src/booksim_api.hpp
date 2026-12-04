@@ -2,6 +2,7 @@
 #define BOOKSIM_API_HPP
 
 #include <string>
+#include <vector>
 
 struct BookSimPacketInfo {
     int pid;
@@ -9,6 +10,7 @@ struct BookSimPacketInfo {
     int dst;
     int ctime;
     int itime;
+    int head_atime;
     int atime;
     int total_latency;
     int network_latency;
@@ -21,6 +23,7 @@ struct BookSimPacketInfo {
     int op_idx;
     double op_start_ns;
     double op_end_ns;
+    std::vector<int> hop_cycles;
 };
 
 // Inicializa la topología de red usando un archivo de configuración de BookSim2.

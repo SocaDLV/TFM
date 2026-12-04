@@ -72,6 +72,7 @@ void Flit::Reset()
   pid       = -1 ;
   packet_size = 1 ;
   hops      = 0 ;
+  hop_cycles.clear();
   watch     = false ;
   record    = false ;
   intm = 0;

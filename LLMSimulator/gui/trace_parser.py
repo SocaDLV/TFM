@@ -22,6 +22,8 @@ from pathlib import Path
 
 SAFE_MAX_PACKETS = 2500
 SAFE_MAX_MESSAGES = 1500
+CYCLE_PLAYBACK_FULL_THRESHOLD = 150000
+CYCLE_PLAYBACK_DEFAULT_WINDOW = 60000
 
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS = {}
@@ -43,6 +45,7 @@ _RESULT_CACHE_LOCK = threading.Lock()
 _SUMMARY_CACHE = OrderedDict()   # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
 _CHRONO_CACHE = OrderedDict()    # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
 _MSG_CACHE = OrderedDict()       # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
+_PLAYBACK_CACHE = OrderedDict()  # (resolved_folder, iteration) -> {"sig": ..., "data": ...}
 _RESULT_CACHE_MAX = 2
 
 _HEAVY_DF_OP_LOCK = threading.Lock()
@@ -99,10 +102,14 @@ def invalidate_simulation_cache(folder_path=None):
             _SUMMARY_CACHE.clear()
             _CHRONO_CACHE.clear()
             _MSG_CACHE.clear()
+            _PLAYBACK_CACHE.clear()
+            _LAST_HOP_CACHE.clear()
         else:
-            for cache_d in (_SUMMARY_CACHE, _CHRONO_CACHE, _MSG_CACHE):
+            for cache_d in (_SUMMARY_CACHE, _CHRONO_CACHE, _MSG_CACHE, _PLAYBACK_CACHE):
                 for k in [k for k in cache_d if k[0] == target_prefix]:
                     del cache_d[k]
+            for k in [k for k in _LAST_HOP_CACHE if k == target_prefix or k.startswith(target_prefix + os.sep)]:
+                del _LAST_HOP_CACHE[k]
 
     gc.collect()
     _malloc_trim()
@@ -307,7 +314,7 @@ def load_packet_csv_cached(folder_path):
 
         essential_cols = [
             "PID", "Source", "Dest",
-            "Creation_Cycle", "Inject_Cycle", "Receive_Cycle",
+            "Creation_Cycle", "Inject_Cycle", "Receive_Cycle", "Head_Receive_Cycle",
             "Num_Flits", "Avg_Flit_Latency",
             "Op_Type", "Op_Idx", "Op_Start_NS",
         ]
@@ -327,6 +334,7 @@ def load_packet_csv_cached(folder_path):
             "Creation_Cycle": "int32",
             "Inject_Cycle": "int32",
             "Receive_Cycle": "int32",
+            "Head_Receive_Cycle": "int32",
             "Total_Latency": "int32",
             "Latency": "int32",
             "Network_Latency": "int32",
@@ -1537,12 +1545,99 @@ def get_chronogram_data(folder_path, iteration="last"):
     return res
 
 
+_LAST_HOP_CACHE = OrderedDict()
+
+
+def _load_last_hop_array_cached(csv_path, expected_len):
+    """
+    Lazily extracts only the final router-entry cycle (last token of Hop_Cycles)
+    as a compact int32 NumPy array for 18-column traces lacking Head_Receive_Cycle.
+    Returns None if Hop_Cycles is absent or unreadable.
+    """
+    resolved = str(Path(csv_path).resolve())
+    try:
+        st = os.stat(resolved)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+    with _RESULT_CACHE_LOCK:
+        cached = _LAST_HOP_CACHE.get(resolved)
+        if cached is not None and cached["sig"] == sig:
+            _LAST_HOP_CACHE.move_to_end(resolved)
+            return cached["arr"]
+
+    arr = None
+    try:
+        with open(resolved, "r", encoding="utf-8", errors="ignore") as fh:
+            hdr = fh.readline().rstrip("\r\n").split(",")
+        hop_col_raw = next((c for c in hdr if c.strip() == "Hop_Cycles"), None)
+        if hop_col_raw is not None:
+            hop_df = pd.read_csv(resolved, usecols=[hop_col_raw], dtype=str)
+            if len(hop_df) == expected_len:
+                out = np.full(expected_len, -1, dtype=np.int32)
+                vals = hop_df[hop_col_raw].tolist()
+                for i, s in enumerate(vals):
+                    if isinstance(s, str) and s:
+                        idx_sep = s.rfind(";")
+                        tok = s[idx_sep + 1:] if idx_sep >= 0 else s
+                        if tok:
+                            try:
+                                out[i] = int(tok)
+                            except ValueError:
+                                pass
+                if np.any(out >= 0):
+                    arr = out
+    except Exception:
+        arr = None
+
+    with _RESULT_CACHE_LOCK:
+        _LAST_HOP_CACHE[resolved] = {"sig": sig, "arr": arr}
+        _LAST_HOP_CACHE.move_to_end(resolved)
+        while len(_LAST_HOP_CACHE) > 4:
+            _LAST_HOP_CACHE.popitem(last=False)
+    return arr
+
+
+def _resolve_head_receive_cycles(df_full, sub_df, csv_path, inj_arr, rx_arr, flits_arr, base_cycles):
+    """
+    Computes exact or Hop_Cycles-derived Head_Receive_Cycle for selected rows.
+    Returns (head_rx_arr: np.ndarray[float64], source_tag: str).
+      - 'exact'      : directly from BookSim2 Head_Receive_Cycle (column 19)
+      - 'hop_cycles' : derived from last Hop_Cycles router entry + 5c IQRouter/eject pipeline
+      - 'nominal'    : legacy fallback max(inj, rx - (flits - 1))
+    """
+    n = len(rx_arr)
+    nominal_min_span = np.maximum(0.0, flits_arr.astype(np.float64) - 1.0)
+    if "Head_Receive_Cycle" in sub_df.columns:
+        raw_h = sub_df["Head_Receive_Cycle"].to_numpy(dtype=np.float64) - base_cycles
+        head_rx = np.minimum(rx_arr, np.maximum(inj_arr, raw_h))
+        return head_rx, "exact"
+
+    last_hop_full = _load_last_hop_array_cached(csv_path, len(df_full))
+    if last_hop_full is not None:
+        row_idx = sub_df.index.to_numpy(dtype=np.int64)
+        valid_mask = (row_idx >= 0) & (row_idx < len(last_hop_full))
+        lh = np.full(n, -1.0, dtype=np.float64)
+        lh[valid_mask] = last_hop_full[row_idx[valid_mask]].astype(np.float64)
+        has_lh = lh >= 0.0
+        est = np.maximum(inj_arr, rx_arr - nominal_min_span)
+        if np.any(has_lh):
+            cand = (lh[has_lh] - (base_cycles[has_lh] if isinstance(base_cycles, np.ndarray) else base_cycles)) + 5.0
+            upper = np.maximum(inj_arr[has_lh], rx_arr[has_lh] - nominal_min_span[has_lh])
+            est[has_lh] = np.minimum(upper, np.maximum(inj_arr[has_lh], cand))
+        return est, "hop_cycles"
+
+    return np.maximum(inj_arr, rx_arr - nominal_min_span), "nominal"
+
+
 def get_packet_tracking_data(folder_path, offset=0, limit=150, regime="custom", iteration="last"):
     """
     Reads packet_tracking_debug.csv via cache, filters according to iteration without copying
     full DataFrames, and returns a paginated slice supporting regime presets ('free', 'medium', 'critical', 'custom').
     """
     folder = Path(folder_path).resolve()
+    csv_path = folder / "packet_tracking_debug.csv"
     df, seg_bounds = load_packet_csv_cached(folder)
     if df is None or df.empty or "Creation_Cycle" not in df.columns or not seg_bounds:
         return {
@@ -1673,6 +1768,11 @@ def get_packet_tracking_data(folder_path, offset=0, limit=150, regime="custom", 
         if "Num_Flits" in df_slice.columns
         else np.full(len(df_slice), 9, dtype=np.int64)
     )
+    head_rx_arr, head_rx_source = _resolve_head_receive_cycles(
+        df, df_slice, csv_path, inj_arr, rx_arr, flits_arr, base_cycles
+    )
+    deliv_span_arr = np.maximum(1.0, rx_arr - head_rx_arr + 1.0)
+    deliv_rate_arr = flits_arr.astype(np.float64) / deliv_span_arr
     size_arr = (
         df_slice["Size_Bytes"].to_numpy(dtype=np.int64)
         if "Size_Bytes" in df_slice.columns
@@ -1709,11 +1809,12 @@ def get_packet_tracking_data(folder_path, offset=0, limit=150, regime="custom", 
     op_i_slice = [int(x) if pd.notna(x) else 1 for x in df_slice["Op_Idx"].tolist()] if "Op_Idx" in df_slice.columns else [1] * len(df_slice)
 
     packets = []
-    for (pid, src, dst, op_t, op_i, flits, size_b, c_cyc, inj_cyc, rx_cyc,
-         q_del, net_l, tot_l, avg_f, prod, p_op_s, p_op_e) in zip(
+    for (pid, src, dst, op_t, op_i, flits, size_b, c_cyc, inj_cyc, head_rx_cyc, rx_cyc,
+         d_span, d_rate, q_del, net_l, tot_l, avg_f, prod, p_op_s, p_op_e) in zip(
         pid_slice, src_slice, dst_slice, op_t_slice, op_i_slice,
         flits_arr.tolist(), size_arr.tolist(),
-        cr_arr.tolist(), inj_arr.tolist(), rx_arr.tolist(),
+        cr_arr.tolist(), inj_arr.tolist(), head_rx_arr.tolist(), rx_arr.tolist(),
+        deliv_span_arr.tolist(), deliv_rate_arr.tolist(),
         q_arr.tolist(), net_arr.tolist(), tot_arr.tolist(),
         avg_flit_arr.tolist(), prod_arr.tolist(),
         op_start_arr.tolist(), op_end_arr.tolist()
@@ -1729,7 +1830,11 @@ def get_packet_tracking_data(folder_path, offset=0, limit=150, regime="custom", 
             "size_bytes": size_b,
             "creation_cycle": c_cyc,
             "inject_cycle": inj_cyc,
+            "head_receive_cycle": round(head_rx_cyc, 1),
             "receive_cycle": rx_cyc,
+            "delivery_span_cycles": round(d_span, 1),
+            "delivery_rate_fpc": round(d_rate, 2),
+            "head_rx_source": head_rx_source,
             "queueing_delay": q_del,
             "queue_delay_cycles": q_del,
             "network_latency": net_l,
@@ -1742,6 +1847,7 @@ def get_packet_tracking_data(folder_path, offset=0, limit=150, regime="custom", 
             "op_end_ns": p_op_e,
             "global_create_ns": p_op_s + c_cyc,
             "global_inject_ns": p_op_s + inj_cyc,
+            "global_head_receive_ns": p_op_s + head_rx_cyc,
             "global_receive_ns": p_op_s + rx_cyc,
         })
 
@@ -1945,12 +2051,20 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
         sel_inject = sel_op_start + sel_inj
         sel_end = sel_op_start + sel_rx
 
+        flits_np = sub["Num_Flits"].to_numpy(dtype=np.int64) if "Num_Flits" in sub.columns else np.full(len(sub), 9, dtype=np.int64)
+        sel_head_rx_rel, head_rx_source = _resolve_head_receive_cycles(
+            df, sub, csv_path, sel_inj, sel_rx, flits_np, sel_base
+        )
+        sel_head_rx_ns = sel_op_start + sel_head_rx_rel
+        sel_deliv_span = np.maximum(1.0, sel_rx - sel_head_rx_rel + 1.0)
+        sel_deliv_rate = flits_np.astype(np.float64) / sel_deliv_span
+
         pids = sub["PID"].to_numpy(dtype=np.int64).tolist()
         srcs = sub["Source"].to_numpy(dtype=np.int64).tolist()
         dsts = sub["Dest"].to_numpy(dtype=np.int64).tolist()
         op_types = [str(x) for x in sub["Op_Type"].tolist()] if "Op_Type" in sub.columns else ["Scatter"] * len(sub)
         op_idxs = [int(x) if pd.notna(x) else 1 for x in sub["Op_Idx"].tolist()] if "Op_Idx" in sub.columns else [1] * len(sub)
-        flits_l = sub["Num_Flits"].to_numpy(dtype=np.int64).tolist() if "Num_Flits" in sub.columns else [9] * len(sub)
+        flits_l = flits_np.tolist()
         size_b_l = sub["Size_Bytes"].to_numpy(dtype=np.int64).tolist() if "Size_Bytes" in sub.columns else [f * 32 for f in flits_l]
         op_start_l = sel_op_start.tolist()
 
@@ -1970,9 +2084,10 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
             tot_lats = (sel_end - sel_start).tolist()
 
         packets = []
-        for pid, src, dst, op_t, op_i, flits, sz_b, op_s, q_d, net_l, tot_l, p_s, p_i, p_e in zip(
+        for pid, src, dst, op_t, op_i, flits, sz_b, op_s, q_d, net_l, tot_l, p_s, p_i, p_hrx, p_e, d_sp, d_rt in zip(
             pids, srcs, dsts, op_types, op_idxs, flits_l, size_b_l, op_start_l, q_delays, net_lats, tot_lats,
-            sel_start.tolist(), sel_inject.tolist(), sel_end.tolist()
+            sel_start.tolist(), sel_inject.tolist(), sel_head_rx_ns.tolist(), sel_end.tolist(),
+            sel_deliv_span.tolist(), sel_deliv_rate.tolist()
         ):
             packets.append({
                 "pid": pid,
@@ -1988,7 +2103,11 @@ def get_packets_in_time_window(folder_path, start_ns, end_ns, iteration="last", 
                 "total_latency_cycles": round(tot_l, 1),
                 "pkt_start_ns": round(p_s, 1),
                 "pkt_inject_ns": round(p_i, 1),
+                "pkt_head_rx_ns": round(p_hrx, 1),
                 "pkt_end_ns": round(p_e, 1),
+                "delivery_span_cycles": round(d_sp, 1),
+                "delivery_rate_fpc": round(d_rt, 2),
+                "head_rx_source": head_rx_source,
             })
 
         return {
@@ -2190,6 +2309,10 @@ def _get_or_build_logical_messages(folder_path, iteration="last"):
             q_cyc = seg["Queueing_Delay"].to_numpy(dtype=np.float64, copy=False) if "Queueing_Delay" in seg.columns else np.maximum(0.0, inject_ns - creation_ns)
             net_cyc = seg["Network_Latency"].to_numpy(dtype=np.float64, copy=False) if "Network_Latency" in seg.columns else np.maximum(0.0, receive_ns - inject_ns)
             flits_arr = seg["Num_Flits"].to_numpy(dtype=np.int64, copy=False) if "Num_Flits" in seg.columns else np.full(n_rows, 9, dtype=np.int64)
+            head_rx_rel, head_rx_src_msg = _resolve_head_receive_cycles(
+                df, seg, csv_path, inj_raw - base_cyc, rx_raw - base_cyc, flits_arr, base_cyc
+            )
+            deliv_span_arr = np.maximum(1.0, (rx_raw - base_cyc) - head_rx_rel + 1.0)
             src_arr = seg["Source"].to_numpy(dtype=np.int32, copy=False)
             dst_arr = seg["Dest"].to_numpy(dtype=np.int32, copy=False)
             op_idx_arr = seg["Op_Idx"].to_numpy(dtype=np.int32, copy=False) if "Op_Idx" in seg.columns else np.ones(n_rows, dtype=np.int32)
@@ -2217,6 +2340,7 @@ def _get_or_build_logical_messages(folder_path, iteration="last"):
             q_s = q_cyc[order]
             net_s = net_cyc[order]
             fl_s = flits_arr[order]
+            dsp_s = deliv_span_arr[order]
             del order
 
             if n_rows > 1:
@@ -2251,12 +2375,22 @@ def _get_or_build_logical_messages(folder_path, iteration="last"):
                 if m_inj > m_end:
                     m_inj = m_end
 
+                inj_list = inj_s[gs:ge].tolist()
+                rx_list = rx_s[gs:ge].tolist()
                 flight_ivs = _merge_flight_intervals_rounded(
-                    inj_s[gs:ge].tolist(),
-                    rx_s[gs:ge].tolist(),
+                    inj_list,
+                    rx_list,
                     m_start,
                     m_end,
                 )
+                arr_starts = [max(a, b - 2.0) for a, b in zip(inj_list, rx_list)]
+                arrival_ivs = _merge_flight_intervals_rounded(
+                    arr_starts,
+                    rx_list,
+                    m_start,
+                    m_end,
+                )
+                first_arrival = round(float(rx_s[gs:ge].min()), 1)
                 total_span = round(max(0.0, m_end - m_start), 1)
                 active_flight = round(sum(iv[1] - iv[0] for iv in flight_ivs), 1)
                 queue_wait = round(max(0.0, total_span - active_flight), 1)
@@ -2285,7 +2419,10 @@ def _get_or_build_logical_messages(folder_path, iteration="last"):
                     "msg_start_ns": m_start,
                     "msg_first_inject_ns": m_inj,
                     "msg_end_ns": m_end,
+                    "first_arrival_ns": first_arrival,
+                    "arrival_bursts": len(arrival_ivs),
                     "flight_intervals": flight_ivs,
+                    "arrival_intervals": arrival_ivs,
                     "active_flight_ns": active_flight,
                     "queue_wait_ns": queue_wait,
                     "total_span_cycles": total_span,
@@ -2293,9 +2430,13 @@ def _get_or_build_logical_messages(folder_path, iteration="last"):
                     "max_queueing_cycles": round(float(q_s[gs:ge].max()), 1),
                     "avg_network_cycles": round(float(net_s[gs:ge].mean()), 1),
                     "max_network_cycles": round(float(net_s[gs:ge].max()), 1),
+                    "avg_delivery_span_cycles": round(float(dsp_s[gs:ge].mean()), 1),
+                    "max_delivery_span_cycles": round(float(dsp_s[gs:ge].max()), 1),
+                    "avg_delivery_rate_fpc": round(float(fl_s[gs:ge].mean() / max(1.0, float(dsp_s[gs:ge].mean()))), 2),
+                    "head_rx_source": head_rx_src_msg,
                 })
 
-            del op_c_s, op_s_s, src_s, dst_s, op_i_s, cr_s, inj_s, rx_s, q_s, net_s, fl_s
+            del op_c_s, op_s_s, src_s, dst_s, op_i_s, cr_s, inj_s, rx_s, q_s, net_s, fl_s, dsp_s
 
     all_messages.sort(key=lambda m: (m["iter_idx"], m["msg_start_ns"], m["op_idx"], m["src"], m["dst"]))
     for seq_id, m in enumerate(all_messages, start=1):
@@ -3169,4 +3310,507 @@ def get_topology_traffic_data(folder_path=None, iteration="last", op_filter="all
         "nodes": nodes,
         "flows": flows,
         "links": links
+    }
+
+
+def _normalize_playback_op_name(raw_op):
+    s = str(raw_op).strip().lower()
+    if "scatter" in s:
+        return "Scatter"
+    if "gather" in s:
+        return "Gather"
+    if "allreduce" in s or "all_reduce" in s:
+        return "AllReduce"
+    return str(raw_op).strip() or "Network"
+
+
+def _build_cycle_playback_cache_entry(folder, iteration):
+    """
+    Builds and returns the full NumPy-backed cycle-by-cycle playback base entry
+    for (folder, iteration): topology, links, routing_paths, per-GPU state intervals,
+    and globally-aligned packet lifecycle arrays sorted by c_create.
+    """
+    summary = get_simulation_summary(folder, iteration=iteration)
+    meta = summary.get("metadata", {})
+    model = meta.get("model", "mixtral")
+    topo = meta.get("topology", "torus")
+    net_dims = str(meta.get("net_dims", str(meta.get("num_gpus", 8))))
+    num_gpus = int(meta.get("num_gpus", 8))
+    num_iters = int(summary.get("num_iterations", 1))
+
+    # 1. Nodes, physical links, adjacency list
+    links = infer_topology_links(topo, net_dims, num_gpus)
+    adj_list = {}
+    for l in links:
+        u, v = l["src"], l["dst"]
+        adj_list.setdefault(u, []).append(v)
+        adj_list.setdefault(v, []).append(u)
+
+    nodes = [
+        {
+            "id": d,
+            "label": f"GPU {d}",
+            "experts": get_node_expert_label(model, d, num_gpus),
+        }
+        for d in range(num_gpus)
+    ]
+
+    # 2. GPU state intervals from chronogram tracks
+    chrono = get_chronogram_data(folder, iteration=iteration)
+    tracks = chrono.get("tracks", [])
+    gpu_intervals = [[] for _ in range(num_gpus)]
+    max_trc_cycle = 0
+
+    for d in range(num_gpus):
+        track_blocks = tracks[d] if d < len(tracks) else []
+        intervals = []
+        for b in track_blocks:
+            st_ns = float(b.get("start_ns", 0.0))
+            en_ns = float(b.get("end_ns", st_ns))
+            if en_ns <= st_ns:
+                continue
+            start_c = int(round(st_ns))
+            end_c = int(round(en_ns))
+            if end_c <= start_c:
+                end_c = start_c + 1
+
+            # Prevent overlap due to integer rounding
+            if intervals and start_c < intervals[-1][1]:
+                start_c = intervals[-1][1]
+                if end_c <= start_c:
+                    continue
+
+            cat = str(b.get("category", "calc")).lower()
+            if cat == "stall":
+                state = "stall"
+            elif cat in ("scatter", "gather", "all_reduce"):
+                state = "network"
+            else:
+                state = "compute"
+
+            op_name = str(b.get("macro_op") or ("Stall" if state == "stall" else "Compute"))
+            raw_layer = b.get("layer")
+            if raw_layer is not None and str(raw_layer).strip() != "":
+                ls = str(raw_layer).strip()
+                layer_str = ls if ls.lower().startswith("layer") else f"Layer {ls}"
+            else:
+                layer_str = ""
+
+            if state == "stall":
+                sub_op = "Barrera BSP / Espera"
+            elif state == "network":
+                ln = b.get("local_net") or {}
+                if ln.get("op_type") and ln.get("op_idx") is not None:
+                    sub_op = f"{ln['op_type']} #{ln['op_idx']} ({ln.get('pkts', 0)} pkts)"
+                else:
+                    sub_op = str(b.get("title") or op_name)
+            else:
+                sub_op = str(b.get("subtitle") or b.get("title") or op_name)
+
+            intervals.append([start_c, end_c, state, op_name, layer_str, sub_op])
+            if end_c > max_trc_cycle:
+                max_trc_cycle = end_c
+
+        gpu_intervals[d] = intervals
+
+    # 3. Packet lifecycle arrays aligned to global clock (1 cycle = 1 ns)
+    csv_path = folder / "packet_tracking_debug.csv"
+    has_packet_data = False
+    empty_i64 = np.empty(0, dtype=np.int64)
+    empty_i32 = np.empty(0, dtype=np.int32)
+    empty_i16 = np.empty(0, dtype=np.int16)
+
+    pids_arr = empty_i64
+    srcs_arr = empty_i16
+    dsts_arr = empty_i16
+    c_creates_arr = empty_i64
+    c_injects_arr = empty_i64
+    c_receives_arr = empty_i64
+    flits_arr = empty_i16
+    ops_list = []
+    layers_list = []
+    hop_cycles_list = None
+    has_exact_hops = False
+    max_packet_span = 0
+    max_pkt_cycle = 0
+    active_pairs = set()
+
+    if csv_path.exists():
+        df, seg_bounds = load_packet_csv_cached(folder)
+        if df is not None and not df.empty and "Creation_Cycle" in df.columns and seg_bounds:
+            # Check lazily if Hop_Cycles column exists in CSV header (zero RAM overhead for Tabs 2/3)
+            raw_hop_series = None
+            try:
+                with open(csv_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    hdr = fh.readline().rstrip("\r\n").split(",")
+                hop_col_raw = next((c for c in hdr if c.strip() == "Hop_Cycles"), None)
+                if hop_col_raw is not None:
+                    hop_df = pd.read_csv(csv_path, usecols=[hop_col_raw], dtype=str)
+                    if len(hop_df) == len(df):
+                        raw_hop_series = hop_df[hop_col_raw]
+            except Exception as _hop_err:
+                print(f"⚠️ trace_parser: No se pudo cargar columna Hop_Cycles: {_hop_err}")
+                raw_hop_series = None
+
+            _, _, offsets = get_cluster_iteration_info(folder)
+            if iteration == "all":
+                slices = [
+                    (seg_bounds[k], offsets[k] if k < len(offsets) else 0.0)
+                    for k in range(len(seg_bounds))
+                ]
+            elif iteration == "last":
+                slices = [(seg_bounds[-1], 0.0)]
+            else:
+                try:
+                    idx = max(0, min(int(iteration) - 1, len(seg_bounds) - 1))
+                except ValueError:
+                    idx = len(seg_bounds) - 1
+                slices = [(seg_bounds[idx], 0.0)]
+
+            trc_by_cat = _build_trc_layer_lookup(folder, iteration, offsets)
+            layer_lookup_cache = {}
+
+            chunk_pids = []
+            chunk_srcs = []
+            chunk_dsts = []
+            chunk_cc = []
+            chunk_ci = []
+            chunk_cr = []
+            chunk_flits = []
+            chunk_ops = []
+            chunk_layers = []
+            chunk_hops = [] if raw_hop_series is not None else None
+
+            has_pid = "PID" in df.columns
+            has_inj = "Inject_Cycle" in df.columns
+            has_flits = "Num_Flits" in df.columns
+            has_op_type = "Op_Type" in df.columns
+            has_op_idx = "Op_Idx" in df.columns
+            has_op_start = "Op_Start_NS" in df.columns
+
+            with (_HEAVY_DF_OP_LOCK if len(df) > 1_000_000 else nullcontext()):
+                for (s_b, e_b), off_ns in slices:
+                    if e_b <= s_b:
+                        continue
+                    seg = df.iloc[s_b:e_b]
+                    n_rows = len(seg)
+                    if n_rows == 0:
+                        continue
+
+                    cr_raw = seg["Creation_Cycle"].to_numpy(dtype=np.float64, copy=False)
+                    inj_raw = seg["Inject_Cycle"].to_numpy(dtype=np.float64, copy=False) if has_inj else cr_raw
+                    rx_raw = seg["Receive_Cycle"].to_numpy(dtype=np.float64, copy=False)
+                    op_start_arr = seg["Op_Start_NS"].to_numpy(dtype=np.float64, copy=False) if has_op_start else np.zeros(n_rows, dtype=np.float64)
+
+                    is_legacy = (cr_raw.min() > 1e7) and has_op_type and has_op_idx
+                    if is_legacy:
+                        base_cycles = seg.groupby(["Op_Type", "Op_Idx"], observed=True)["Creation_Cycle"].transform("min").to_numpy(dtype=np.float64)
+                    else:
+                        base_cycles = 0.0
+
+                    g_create = np.rint(op_start_arr + off_ns + (cr_raw - base_cycles)).astype(np.int64)
+                    g_inject = np.rint(op_start_arr + off_ns + (inj_raw - base_cycles)).astype(np.int64)
+                    g_receive = np.rint(op_start_arr + off_ns + (rx_raw - base_cycles)).astype(np.int64)
+
+                    g_inject = np.maximum(g_inject, g_create)
+                    g_receive = np.maximum(g_receive, g_inject + 1)
+
+                    pid_v = seg["PID"].to_numpy(dtype=np.int64, copy=False) if has_pid else np.arange(s_b, e_b, dtype=np.int64)
+                    src_v = seg["Source"].to_numpy(dtype=np.int16, copy=False)
+                    dst_v = seg["Dest"].to_numpy(dtype=np.int16, copy=False)
+                    flt_v = seg["Num_Flits"].to_numpy(dtype=np.int16, copy=False) if has_flits else np.full(n_rows, 9, dtype=np.int16)
+
+                    # Fast O(num_collectives) mapping of Op_Type + Layer per row
+                    if has_op_type:
+                        raw_ops_arr = seg["Op_Type"].astype(str).to_numpy()
+                        norm_ops = [_normalize_playback_op_name(x) for x in raw_ops_arr]
+                    else:
+                        norm_ops = ["Scatter"] * n_rows
+
+                    # Map (op_name, rounded op_start_ns + off_ns) -> layer label
+                    row_layers = [""] * n_rows
+                    if trc_by_cat:
+                        op_starts_shifted = op_start_arr + off_ns
+                        for i in range(n_rows):
+                            op_n = norm_ops[i]
+                            os_val = round(float(op_starts_shifted[i]), 1)
+                            ck = (op_n, os_val)
+                            lbl = layer_lookup_cache.get(ck)
+                            if lbl is None:
+                                matched = _resolve_op_layer_tag(trc_by_cat, op_n, os_val)
+                                lbl = matched if matched else ""
+                                layer_lookup_cache[ck] = lbl
+                            row_layers[i] = lbl
+
+                    if chunk_hops is not None:
+                        hop_vals_raw = raw_hop_series.iloc[s_b:e_b].tolist()
+                        shift_arr = op_start_arr + off_ns - base_cycles
+                        row_hops = [None] * n_rows
+                        for i in range(n_rows):
+                            hs = hop_vals_raw[i]
+                            if isinstance(hs, str) and hs:
+                                parts = hs.split(";")
+                                sh = float(shift_arr[i])
+                                inj_c = int(g_inject[i])
+                                rx_c = int(g_receive[i])
+                                parsed = []
+                                for p_tok in parts:
+                                    if p_tok:
+                                        try:
+                                            gv = int(round(sh + float(p_tok)))
+                                            if gv < inj_c:
+                                                gv = inj_c
+                                            elif gv > rx_c:
+                                                gv = rx_c
+                                            parsed.append(gv)
+                                        except ValueError:
+                                            pass
+                                if parsed:
+                                    row_hops[i] = parsed
+                                    has_exact_hops = True
+                        chunk_hops.extend(row_hops)
+
+                    chunk_pids.append(pid_v)
+                    chunk_srcs.append(src_v)
+                    chunk_dsts.append(dst_v)
+                    chunk_cc.append(g_create)
+                    chunk_ci.append(g_inject)
+                    chunk_cr.append(g_receive)
+                    chunk_flits.append(flt_v)
+                    chunk_ops.extend(norm_ops)
+                    chunk_layers.extend(row_layers)
+
+            if chunk_cc:
+                has_packet_data = True
+                pids_arr = chunk_pids[0] if len(chunk_pids) == 1 else np.concatenate(chunk_pids)
+                srcs_arr = chunk_srcs[0] if len(chunk_srcs) == 1 else np.concatenate(chunk_srcs)
+                dsts_arr = chunk_dsts[0] if len(chunk_dsts) == 1 else np.concatenate(chunk_dsts)
+                c_creates_arr = chunk_cc[0] if len(chunk_cc) == 1 else np.concatenate(chunk_cc)
+                c_injects_arr = chunk_ci[0] if len(chunk_ci) == 1 else np.concatenate(chunk_ci)
+                c_receives_arr = chunk_cr[0] if len(chunk_cr) == 1 else np.concatenate(chunk_cr)
+                flits_arr = chunk_flits[0] if len(chunk_flits) == 1 else np.concatenate(chunk_flits)
+
+                # Sort strictly by c_create ascending for O(log N) binary search
+                order = np.argsort(c_creates_arr, kind="mergesort")
+                pids_arr = pids_arr[order]
+                srcs_arr = srcs_arr[order]
+                dsts_arr = dsts_arr[order]
+                c_creates_arr = c_creates_arr[order]
+                c_injects_arr = c_injects_arr[order]
+                c_receives_arr = c_receives_arr[order]
+                flits_arr = flits_arr[order]
+                ops_list = [chunk_ops[i] for i in order]
+                layers_list = [chunk_layers[i] for i in order]
+                if has_exact_hops and chunk_hops is not None:
+                    hop_cycles_list = [chunk_hops[i] for i in order]
+
+                spans = c_receives_arr - c_creates_arr
+                max_packet_span = int(spans.max()) if len(spans) > 0 else 0
+                max_pkt_cycle = int(c_receives_arr.max()) if len(c_receives_arr) > 0 else 0
+
+                # Collect unique active (src, dst) pairs using fast integer key
+                pair_codes = np.unique(srcs_arr.astype(np.int32) * 10000 + dsts_arr.astype(np.int32))
+                for code in pair_codes:
+                    s_id = int(code // 10000)
+                    d_id = int(code % 10000)
+                    if 0 <= s_id < num_gpus and 0 <= d_id < num_gpus and s_id != d_id:
+                        active_pairs.add((s_id, d_id))
+
+    # 4. Precompute deterministic routing paths for all active pairs (and all pairs if small cluster)
+    if not active_pairs and num_gpus <= 16:
+        for s_id in range(num_gpus):
+            for d_id in range(num_gpus):
+                if s_id != d_id:
+                    active_pairs.add((s_id, d_id))
+
+    routing_paths = {}
+    for s_id, d_id in sorted(active_pairs):
+        routing_paths[f"{s_id}_{d_id}"] = _compute_routing_path(s_id, d_id, topo, net_dims, num_gpus, adj_list)
+
+    max_cycle = max(max_trc_cycle, max_pkt_cycle, 1)
+
+    return {
+        "folder_name": folder.name,
+        "model": model,
+        "topology": topo,
+        "net_dims": net_dims,
+        "num_gpus": num_gpus,
+        "vcs": int(meta.get("vcs", 4)),
+        "routing": meta.get("routing", "dim_order"),
+        "switching": meta.get("switching", "wormhole"),
+        "vc_buf_size": int(meta.get("vc_buf_size", 8)),
+        "gpu_gen": meta.get("gpu_gen", "B100"),
+        "comm_protocol": meta.get("comm_protocol", "two_sided_nccl"),
+        "num_iterations": num_iters,
+        "active_iteration": str(iteration),
+        "has_packet_data": has_packet_data,
+        "has_exact_hops": bool(has_exact_hops),
+        "max_cycle": int(max_cycle),
+        "max_packet_span": int(max_packet_span),
+        "total_packets": int(len(c_creates_arr)),
+        "nodes": nodes,
+        "links": links,
+        "routing_paths": routing_paths,
+        "gpu_intervals": gpu_intervals,
+        # Internal NumPy / list backing stores
+        "_pids": pids_arr,
+        "_srcs": srcs_arr,
+        "_dsts": dsts_arr,
+        "_c_creates": c_creates_arr,
+        "_c_injects": c_injects_arr,
+        "_c_receives": c_receives_arr,
+        "_flits": flits_arr,
+        "_ops": ops_list,
+        "_layers": layers_list,
+        "_hop_cycles": hop_cycles_list,
+    }
+
+
+def get_topology_cycle_playback_data(folder_path, iteration="last", window_start=None, window_end=None):
+    """
+    Returns cycle-by-cycle playback payload for Tab 4 ('Métricas ciclo a ciclo').
+    - When total packets <= 150,000 (and no window requested): returns full columnar arrays
+      with is_windowed=False for instantaneous client-side O(log N) playback.
+    - When total packets > 150,000 (e.g. DeepSeek-V3 >1M packets) or explicit window requested:
+      filters [window_start, window_end] (c_receive >= window_start and c_create <= window_end)
+      with a safe cap of 150,000 packets and is_windowed=True.
+    """
+    folder = Path(folder_path).resolve()
+    if not folder.exists():
+        raise FileNotFoundError(f"Carpeta no encontrada: {folder_path}")
+
+    cache_key = (str(folder), str(iteration))
+    sig = _get_folder_sig(folder)
+    entry = None
+    if sig is not None:
+        with _RESULT_CACHE_LOCK:
+            cached = _PLAYBACK_CACHE.get(cache_key)
+            if cached is not None and cached["sig"] == sig:
+                _PLAYBACK_CACHE.move_to_end(cache_key)
+                entry = cached["data"]
+
+    if entry is None:
+        entry = _build_cycle_playback_cache_entry(folder, iteration)
+        if sig is not None:
+            with _RESULT_CACHE_LOCK:
+                _PLAYBACK_CACHE[cache_key] = {"sig": sig, "data": entry}
+                _PLAYBACK_CACHE.move_to_end(cache_key)
+                while len(_PLAYBACK_CACHE) > _RESULT_CACHE_MAX:
+                    _PLAYBACK_CACHE.popitem(last=False)
+
+    total_pkts = entry["total_packets"]
+    max_cycle = entry["max_cycle"]
+    max_span = entry["max_packet_span"]
+
+    c_creates = entry["_c_creates"]
+    c_injects = entry["_c_injects"]
+    c_receives = entry["_c_receives"]
+
+    use_window = (
+        total_pkts > CYCLE_PLAYBACK_FULL_THRESHOLD
+        or window_start is not None
+        or window_end is not None
+    )
+
+    if not use_window:
+        is_windowed = False
+        w_start = 0
+        w_end = max_cycle
+        truncated = False
+        pids_out = entry["_pids"].tolist()
+        srcs_out = entry["_srcs"].tolist()
+        dsts_out = entry["_dsts"].tolist()
+        cc_out = c_creates.tolist()
+        ci_out = c_injects.tolist()
+        cr_out = c_receives.tolist()
+        flits_out = entry["_flits"].tolist()
+        ops_out = entry["_ops"]
+        layers_out = entry["_layers"]
+        hops_out = entry["_hop_cycles"] if entry.get("has_exact_hops") else None
+    else:
+        is_windowed = True
+        w_start = 0 if window_start is None else max(0, int(window_start))
+        if window_end is None:
+            w_end = min(max_cycle, w_start + CYCLE_PLAYBACK_DEFAULT_WINDOW)
+        else:
+            w_end = max(w_start, min(max_cycle, int(window_end)))
+
+        if total_pkts > 0:
+            # Since c_creates is sorted ascending:
+            # c_receive >= w_start => c_create >= w_start - max_span
+            lo = int(np.searchsorted(c_creates, w_start - max_span, side="left"))
+            hi = int(np.searchsorted(c_creates, w_end, side="right"))
+            if hi > lo:
+                cand_cr = c_receives[lo:hi]
+                rel_mask = cand_cr >= w_start
+                rel_idx = np.flatnonzero(rel_mask) + lo
+            else:
+                rel_idx = np.empty(0, dtype=np.int64)
+        else:
+            rel_idx = np.empty(0, dtype=np.int64)
+
+        truncated = False
+        if len(rel_idx) > CYCLE_PLAYBACK_FULL_THRESHOLD:
+            truncated = True
+            # Shrink window end to the last packet within cap so frontend knows exact covered range
+            rel_idx = rel_idx[:CYCLE_PLAYBACK_FULL_THRESHOLD]
+            w_end = int(c_creates[rel_idx[-1]])
+
+        pids_out = entry["_pids"][rel_idx].tolist()
+        srcs_out = entry["_srcs"][rel_idx].tolist()
+        dsts_out = entry["_dsts"][rel_idx].tolist()
+        cc_out = c_creates[rel_idx].tolist()
+        ci_out = c_injects[rel_idx].tolist()
+        cr_out = c_receives[rel_idx].tolist()
+        flits_out = entry["_flits"][rel_idx].tolist()
+        ops_src = entry["_ops"]
+        layers_src = entry["_layers"]
+        ops_out = [ops_src[i] for i in rel_idx]
+        layers_out = [layers_src[i] for i in rel_idx]
+        hops_src = entry.get("_hop_cycles")
+        hops_out = [hops_src[i] for i in rel_idx] if (entry.get("has_exact_hops") and hops_src is not None) else None
+
+    return {
+        "success": True,
+        "folder_name": entry["folder_name"],
+        "model": entry["model"],
+        "topology": entry["topology"],
+        "net_dims": entry["net_dims"],
+        "num_gpus": entry["num_gpus"],
+        "vcs": entry["vcs"],
+        "routing": entry["routing"],
+        "switching": entry["switching"],
+        "vc_buf_size": entry["vc_buf_size"],
+        "gpu_gen": entry["gpu_gen"],
+        "comm_protocol": entry["comm_protocol"],
+        "num_iterations": entry["num_iterations"],
+        "active_iteration": entry["active_iteration"],
+        "has_packet_data": entry["has_packet_data"],
+        "has_exact_hops": bool(entry.get("has_exact_hops", False)),
+        "max_cycle": max_cycle,
+        "max_packet_span": max_span,
+        "total_packets": total_pkts,
+        "loaded_packets": len(pids_out),
+        "total_packets_in_iter": total_pkts,
+        "returned_packets": len(pids_out),
+        "is_windowed": is_windowed,
+        "window_start": int(w_start),
+        "window_end": int(w_end),
+        "truncated": truncated,
+        "nodes": entry["nodes"],
+        "links": entry["links"],
+        "routing_paths": entry["routing_paths"],
+        "gpu_intervals": entry["gpu_intervals"],
+        "packets": {
+            "pids": pids_out,
+            "srcs": srcs_out,
+            "dsts": dsts_out,
+            "c_creates": cc_out,
+            "c_injects": ci_out,
+            "c_receives": cr_out,
+            "flits": flits_out,
+            "ops": ops_out,
+            "layers": layers_out,
+            "hop_cycles": hops_out,
+        },
     }

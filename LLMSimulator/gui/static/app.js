@@ -210,6 +210,10 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    if (targetTabId !== "tab-topology" && typeof pauseCyclePlayback === "function") {
+      pauseCyclePlayback();
+    }
+
     if (targetTabId === "tab-results") {
       ensureResultsLoaded();
       setTimeout(() => {
@@ -224,7 +228,16 @@ document.addEventListener("DOMContentLoaded", () => {
     } else if (targetTabId === "tab-history") {
       loadHistoryList();
     } else if (targetTabId === "tab-topology") {
-      loadTopologyView();
+      if (typeof activeTopoSubview !== "undefined" && activeTopoSubview === "cycle") {
+        loadTopologyCycleView({ checkActive: true });
+        setTimeout(() => {
+          if (topologyCycleCanvas && topologyCycleCanvas.data) {
+            topologyCycleCanvas.resizeAndRender();
+          }
+        }, 50);
+      } else {
+        loadTopologyView();
+      }
     }
   }
 
@@ -279,6 +292,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (packetFlightCanvas && packetFlightCanvas.packetsData) packetFlightCanvas.render();
     if (hybridSyncController && hybridSyncController.chronoCanvas) hybridSyncController.render();
     if (topologyCanvas && topologyCanvas.data) topologyCanvas.render();
+    if (topologyCycleCanvas && topologyCycleCanvas.data) topologyCycleCanvas.render();
   }
 
   function applyTheme(theme) {
@@ -1562,6 +1576,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (chronoCanvas) chronoCanvas.loadData({ num_gpus: 0, tracks: [] });
       if (packetFlightCanvas) packetFlightCanvas.loadData({ packets: [] });
       if (hybridSyncController) hybridSyncController.loadData({ num_gpus: 0, tracks: [] });
+      if (typeof setCycleEmptyState === "function") setCycleEmptyState();
       lastChronoData = null;
       activeIteration = "last";
       if (iterationSelector) {
@@ -2444,6 +2459,832 @@ document.addEventListener("DOMContentLoaded", () => {
       loadTopologyView(false);
     });
   }
+
+  // =========================================================================
+  // FASE 4.2: Tab 4 Sub-tabs & Cycle-by-Cycle NoC Playback Controller
+  // =========================================================================
+  let topologyCycleCanvas = null;
+  let currentCycleData = null;
+  let activeTopoSubview = "global";
+  let loadedCycleKey = null;
+  let cyclePlaybackTimer = null;
+  let cyclePlaybackDirection = 0; // 0 = paused/stopped, +1 = forward, -1 = reverse
+  let cycleWindowReloadTimer = null;
+  let cycleFetchSeq = 0;
+  const CYCLE_PLAYBACK_INTERVAL_MS = 100; // 10 ciclos/segundo
+  const CYCLE_JUMP_STEP = 500;
+
+  const btnTopoSubviewGlobal = document.getElementById("btn-topo-subview-global");
+  const btnTopoSubviewCycle = document.getElementById("btn-topo-subview-cycle");
+  const topoSubviewGlobal = document.getElementById("topo-subview-global");
+  const topoSubviewCycle = document.getElementById("topo-subview-cycle");
+
+  const topoCycleSimLabel = document.getElementById("topo-cycle-sim-label");
+  const btnTopoCycleLoadActive = document.getElementById("btn-topo-cycle-load-active");
+  const topoCycleIterSelect = document.getElementById("topo-cycle-iter-select");
+  const topoCycleWindowBadge = document.getElementById("topo-cycle-window-badge");
+
+  const cycleCurrentDisplay = document.getElementById("cycle-current-display");
+  const cycleTimeDisplay = document.getElementById("cycle-time-display");
+  const cycleKpiQueued = document.getElementById("cycle-kpi-queued");
+  const cycleKpiInflight = document.getElementById("cycle-kpi-inflight");
+  const cycleKpiStalledRouter = document.getElementById("cycle-kpi-stalled-router");
+  const cycleKpiGpuCompute = document.getElementById("cycle-kpi-gpu-compute");
+  const cycleKpiGpuNetwork = document.getElementById("cycle-kpi-gpu-network");
+  const cycleKpiGpuStall = document.getElementById("cycle-kpi-gpu-stall");
+
+  const btnCycleJumpBack = document.getElementById("btn-cycle-jump-back");
+  const btnCycleReverse = document.getElementById("btn-cycle-reverse");
+  const btnCyclePlay = document.getElementById("btn-cycle-play");
+  const btnCyclePause = document.getElementById("btn-cycle-pause");
+  const btnCycleStop = document.getElementById("btn-cycle-stop");
+  const btnCycleJumpFwd = document.getElementById("btn-cycle-jump-fwd");
+  const cyclePlaySpeedSelect = document.getElementById("cycle-play-speed");
+  const cycleSlider = document.getElementById("cycle-slider");
+  const cycleJumpInput = document.getElementById("cycle-jump-input");
+
+  function getCyclePlaybackIntervalMs() {
+    if (!cyclePlaySpeedSelect) return CYCLE_PLAYBACK_INTERVAL_MS;
+    const ms = parseInt(cyclePlaySpeedSelect.value, 10);
+    return (!isNaN(ms) && ms >= 10 && ms <= 5000) ? ms : CYCLE_PLAYBACK_INTERVAL_MS;
+  }
+
+  const topoCycleGraphTitle = document.getElementById("topo-cycle-graph-title");
+  const topoCycleGraphSub = document.getElementById("topo-cycle-graph-sub");
+  const topoCycleMetaTags = document.getElementById("topo-cycle-meta-tags");
+  const topoCycleEmptyNotice = document.getElementById("topo-cycle-empty-notice");
+
+  const cycleInspectorTitle = document.getElementById("cycle-inspector-title");
+  const cycleInspectorBadge = document.getElementById("cycle-inspector-badge");
+  const cycleInspectorContent = document.getElementById("cycle-inspector-content");
+
+  if (document.getElementById("topology-cycle-canvas") && typeof TopologyCycleCanvas === "function") {
+    topologyCycleCanvas = new TopologyCycleCanvas("topology-cycle-canvas", "topology-cycle-tooltip");
+    topologyCycleCanvas.onCycleEvaluated = (snap) => syncCycleReadout(snap);
+    topologyCycleCanvas.onSelectionChanged = () => renderCycleInspector();
+  }
+
+  function renderCycleInspector() {
+    if (!cycleInspectorContent || !cycleInspectorTitle || !cycleInspectorBadge) return;
+    if (!topologyCycleCanvas || !topologyCycleCanvas.pinnedTarget || !currentCycleData) {
+      cycleInspectorTitle.textContent = "Inspector en Vivo";
+      cycleInspectorBadge.className = "badge badge-neutral";
+      cycleInspectorBadge.textContent = "Sin selección";
+      cycleInspectorContent.innerHTML = `
+        <div class="inspector-prompt">
+          <p><strong>Seguimiento continuo (Click-to-Pin):</strong> haz clic sobre cualquier <em>GPU</em> o <em>bolita de paquete</em> (amarilla o azul) en el grafo para fijar su ficha microarquitectónica y ver cómo evoluciona ciclo a ciclo al usar Play o el slider.</p>
+        </div>
+      `;
+      return;
+    }
+
+    const pin = topologyCycleCanvas.pinnedTarget;
+
+    if (pin.kind === "packet") {
+      const info = topologyCycleCanvas.getPinnedPacketLiveDetails();
+      if (!info) {
+        cycleInspectorTitle.textContent = `Paquete PID #${pin.pid}`;
+        cycleInspectorBadge.className = "badge badge-neutral";
+        cycleInspectorBadge.textContent = "Fuera de ventana";
+        cycleInspectorContent.innerHTML = `
+          <div class="cycle-inspector-actions">
+            <button id="btn-cycle-unpin" class="btn-outline btn-sm" type="button">Deseleccionar</button>
+          </div>
+          <div class="inspector-prompt">
+            <p>El paquete <code>PID #${pin.pid}</code> está fuera de la ventana temporal cargada actualmente.</p>
+          </div>
+        `;
+        const unpinBtn = document.getElementById("btn-cycle-unpin");
+        if (unpinBtn) unpinBtn.addEventListener("click", () => topologyCycleCanvas.clearPin());
+        return;
+      }
+
+      const { meta, kinematics: kin, steps, cycle } = info;
+      const bytes = (meta.flits || 9) * 32;
+      const pathStr = (meta.path || [meta.src, meta.dst]).map(id => `G${id}`).join(" → ");
+      const queueDelay = Math.max(0, meta.c_inject - meta.c_create);
+      const netLat = Math.max(0, meta.c_receive - meta.c_inject);
+
+      cycleInspectorTitle.textContent = `Paquete PID #${meta.pid}`;
+      let badgeCls = "badge-scatter";
+      let badgeLabel = "En Vuelo";
+      let bannerCls = "is-transit";
+      if (kin.phase === "not_created") {
+        badgeCls = "badge-neutral";
+        badgeLabel = "No creado";
+        bannerCls = "";
+      } else if (kin.phase === "queued") {
+        badgeCls = "badge-construction";
+        badgeLabel = "Cola NIC";
+        bannerCls = "is-stalled";
+      } else if (kin.phase === "delivered") {
+        badgeCls = "badge-calc";
+        badgeLabel = "Entregado";
+        bannerCls = "is-delivered";
+      } else if (kin.isStalledAtRouter) {
+        badgeCls = "badge-allreduce";
+        badgeLabel = `Retenido R${kin.routerId}`;
+        bannerCls = "is-stalled";
+      }
+      cycleInspectorBadge.className = `badge ${badgeCls}`;
+      cycleInspectorBadge.textContent = badgeLabel;
+
+      let hopRowsHtml = "";
+      for (const s of steps) {
+        const rowCls = s.status === "stalled"
+          ? "cycle-hop-row-stalled"
+          : (s.status === "active" ? "cycle-hop-row-active" : (s.status === "done" ? "cycle-hop-row-done" : ""));
+        const nodeCol = s.nextRouterId !== null
+          ? `R${s.routerId} → R${s.nextRouterId}${s.isWrap ? " (W)" : ""}`
+          : `R${s.routerId} (Dest)`;
+        const statusIcon = s.status === "done"
+          ? "✓ Listo"
+          : (s.status === "stalled" ? "⏸ Contención" : (s.status === "active" ? "▶ Activo" : "· Pend."));
+        const holdCol = s.nextRouterId !== null
+          ? `${s.routerHoldCycles}c${s.wasCongested ? " ⚠" : ""}`
+          : `${s.dwellCycles}c (drain)`;
+        hopRowsHtml += `
+          <tr class="${rowCls}">
+            <td class="mono">${nodeCol}</td>
+            <td class="mono">${s.estimated ? "~" : ""}${s.enterCycle.toLocaleString()}</td>
+            <td class="mono">${holdCol}</td>
+            <td>${statusIcon}</td>
+          </tr>
+        `;
+      }
+
+      cycleInspectorContent.innerHTML = `
+        <div class="node-inspector-content">
+          <div class="cycle-inspector-actions">
+            <button id="btn-cycle-focus-pkt" class="btn-primary btn-sm" type="button">Centrar en inyección</button>
+            <button id="btn-cycle-unpin" class="btn-outline btn-sm" type="button">Deseleccionar</button>
+          </div>
+
+          <div class="cycle-status-banner ${bannerCls}">
+            <strong>Ciclo ${cycle.toLocaleString()}:</strong> ${escapeHtml(kin.statusText)}
+          </div>
+
+          <div>
+            <div class="inspector-section-title">Identidad y Ruta del Paquete</div>
+            <div class="node-kpi-grid">
+              <div class="node-kpi-box">
+                <span class="label">Colectiva / Capa:</span>
+                <span class="val">${escapeHtml(meta.op_name)}${meta.layer ? ` · ${escapeHtml(meta.layer)}` : ""}</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Tamaño:</span>
+                <span class="val mono">${meta.flits} flits (${bytes} B)</span>
+              </div>
+              <div class="node-kpi-box" style="grid-column: span 2;">
+                <span class="label">Ruta completa:</span>
+                <span class="val mono">${escapeHtml(pathStr)}</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Creación / Inyección:</span>
+                <span class="val mono">${meta.c_create.toLocaleString()} / ${meta.c_inject.toLocaleString()} c</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Llegada (Retiro Tail):</span>
+                <span class="val mono">${meta.c_receive.toLocaleString()} c</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Espera Cola NIC:</span>
+                <span class="val mono" style="color:var(--warning);">${queueDelay.toLocaleString()} c</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Latencia en Red:</span>
+                <span class="val mono" style="color:var(--accent);">${netLat.toLocaleString()} c</span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="inspector-section-title">Cronología Salto a Salto (${kin.hasExactHops ? "Hop_Cycles Exacto" : "Estimado"})</div>
+            <div class="node-flow-table-wrapper">
+              <table class="cycle-hop-table">
+                <thead>
+                  <tr>
+                    <th>Nodo / Enlace</th>
+                    <th>Entrada</th>
+                    <th>Retención</th>
+                    <th>Estado</th>
+                  </tr>
+                </thead>
+                <tbody>${hopRowsHtml}</tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const focusBtn = document.getElementById("btn-cycle-focus-pkt");
+      if (focusBtn) {
+        focusBtn.addEventListener("click", () => {
+          pauseCyclePlayback();
+          setPlaybackCycle(meta.c_inject, true);
+        });
+      }
+      const unpinBtn = document.getElementById("btn-cycle-unpin");
+      if (unpinBtn) {
+        unpinBtn.addEventListener("click", () => topologyCycleCanvas.clearPin());
+      }
+      return;
+    }
+
+    if (pin.kind === "gpu") {
+      const info = topologyCycleCanvas.getPinnedGpuLiveDetails();
+      if (!info) return;
+      const { node, state: st, stats: gs, queuedList, txInflightList, rxInflightList, routerStalledList, cycle } = info;
+      const stMeta = {
+        compute: { label: "Cómputo", cls: "badge-calc", banner: "is-delivered" },
+        network: { label: "Red", cls: "badge-scatter", banner: "is-transit" },
+        stall: { label: "Stall / Barrera", cls: "badge-allreduce", banner: "is-stalled" },
+        idle: { label: "Inactivo", cls: "badge-neutral", banner: "" }
+      }[st.state] || { label: "Inactivo", cls: "badge-neutral", banner: "" };
+
+      const blockDur = Math.max(0, st.end_c - st.start_c);
+      const elapsed = blockDur > 0 ? Math.max(0, cycle - st.start_c) : 0;
+      const pct = blockDur > 0 ? Math.min(100, Math.round((elapsed / blockDur) * 100)) : 0;
+
+      cycleInspectorTitle.textContent = `GPU ${node.id} · Seguimiento`;
+      cycleInspectorBadge.className = `badge ${stMeta.cls}`;
+      cycleInspectorBadge.textContent = stMeta.label;
+
+      const buildPidChips = (list, extraCls, emptyMsg) => {
+        if (!list || list.length === 0) {
+          return `<span style="font-size:11px;color:var(--text-muted);">${emptyMsg}</span>`;
+        }
+        return `<div class="cycle-pid-chip-list">` + list.map(p =>
+          `<button class="cycle-pid-chip ${extraCls}" data-pin-pid="${p.pid}" type="button" title="Seguir PID #${p.pid} (G${p.src}→G${p.dst})">#${p.pid} <span style="opacity:0.7;">G${p.src}→G${p.dst}</span></button>`
+        ).join("") + `</div>`;
+      };
+
+      cycleInspectorContent.innerHTML = `
+        <div class="node-inspector-content">
+          <div class="cycle-inspector-actions">
+            <button id="btn-cycle-unpin" class="btn-outline btn-sm" type="button">Deseleccionar</button>
+          </div>
+
+          <div class="cycle-status-banner ${stMeta.banner}">
+            <strong>Ciclo ${cycle.toLocaleString()}:</strong> ${escapeHtml(st.op_name)}${st.layer ? ` · ${escapeHtml(st.layer)}` : ""}<br/>
+            <span style="color:var(--text-secondary);">${escapeHtml(st.sub_op || "—")}</span>
+            ${blockDur > 0 ? `<div class="mono" style="margin-top:3px;font-size:11px;">Progreso bloque: ${elapsed.toLocaleString()} / ${blockDur.toLocaleString()} c (${pct}%)</div>` : ""}
+          </div>
+
+          <div>
+            <div class="inspector-section-title">Actividad de Red en Ciclo ${cycle.toLocaleString()}</div>
+            <div class="node-kpi-grid">
+              <div class="node-kpi-box">
+                <span class="label">Cola NIC TX (Amarillos):</span>
+                <span class="val mono" style="color:var(--warning);">${gs.txQueued.toLocaleString()}</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Retenidos en Router ${node.id}:</span>
+                <span class="val mono" style="color:${gs.routerStalled > 0 ? "var(--danger)" : "var(--text-muted)"};">${(gs.routerStalled || 0).toLocaleString()}</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Emitidos en vuelo (TX):</span>
+                <span class="val mono" style="color:var(--accent);">${gs.txInflight.toLocaleString()}</span>
+              </div>
+              <div class="node-kpi-box">
+                <span class="label">Entrantes en vuelo (RX):</span>
+                <span class="val mono" style="color:var(--accent);">${gs.rxInflight.toLocaleString()}</span>
+              </div>
+            </div>
+          </div>
+
+          ${routerStalledList.length > 0 ? `
+          <div>
+            <div class="inspector-section-title">Retenidos por Contención en Router ${node.id} (Clic para seguir)</div>
+            ${buildPidChips(routerStalledList, "chip-stalled", "Ninguno")}
+          </div>` : ""}
+
+          <div>
+            <div class="inspector-section-title">En Cola NIC TX (Clic para seguir PID)</div>
+            ${buildPidChips(queuedList, "chip-queued", "Cola NIC vacía en este ciclo")}
+          </div>
+
+          <div>
+            <div class="inspector-section-title">Emitidos en Vuelo TX (Clic para seguir PID)</div>
+            ${buildPidChips(txInflightList, "", "Sin paquetes TX en vuelo")}
+          </div>
+
+          <div>
+            <div class="inspector-section-title">Entrantes hacia GPU ${node.id} RX (Clic para seguir PID)</div>
+            ${buildPidChips(rxInflightList, "", "Sin paquetes RX entrantes")}
+          </div>
+        </div>
+      `;
+
+      const unpinBtn = document.getElementById("btn-cycle-unpin");
+      if (unpinBtn) {
+        unpinBtn.addEventListener("click", () => topologyCycleCanvas.clearPin());
+      }
+      cycleInspectorContent.querySelectorAll("[data-pin-pid]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const pid = parseInt(btn.getAttribute("data-pin-pid"), 10);
+          if (!isNaN(pid)) topologyCycleCanvas.pinPacketByPid(pid);
+        });
+      });
+    }
+  }
+
+  function updateCycleTransportButtons() {
+    const hasData = !!(currentCycleData && currentCycleData.nodes && currentCycleData.nodes.length > 0);
+    const isPlaying = cyclePlaybackTimer !== null;
+
+    if (btnCycleJumpBack) btnCycleJumpBack.disabled = !hasData;
+    if (btnCycleReverse) {
+      btnCycleReverse.disabled = !hasData;
+      btnCycleReverse.classList.toggle("btn-primary", isPlaying && cyclePlaybackDirection < 0);
+      btnCycleReverse.classList.toggle("btn-outline", !(isPlaying && cyclePlaybackDirection < 0));
+    }
+    if (btnCyclePlay) {
+      btnCyclePlay.disabled = !hasData;
+      btnCyclePlay.classList.toggle("btn-primary", !isPlaying || cyclePlaybackDirection > 0);
+      btnCyclePlay.classList.toggle("btn-outline", isPlaying && cyclePlaybackDirection < 0);
+    }
+    if (btnCyclePause) btnCyclePause.disabled = !hasData || !isPlaying;
+    if (btnCycleStop) btnCycleStop.disabled = !hasData;
+    if (btnCycleJumpFwd) btnCycleJumpFwd.disabled = !hasData;
+    if (cycleSlider) cycleSlider.disabled = !hasData;
+    if (cycleJumpInput) cycleJumpInput.disabled = !hasData;
+  }
+
+  function pauseCyclePlayback() {
+    if (cyclePlaybackTimer !== null) {
+      clearInterval(cyclePlaybackTimer);
+      cyclePlaybackTimer = null;
+    }
+    cyclePlaybackDirection = 0;
+    updateCycleTransportButtons();
+  }
+
+  function stopCyclePlayback() {
+    pauseCyclePlayback();
+    if (currentCycleData && topologyCycleCanvas) {
+      setPlaybackCycle(0, true);
+    }
+  }
+
+  function syncCycleReadout(snap) {
+    if (!snap || !currentCycleData) return;
+    const c = Math.max(0, Math.round(snap.cycle || 0));
+    const maxC = Math.max(0, Math.round(currentCycleData.max_cycle || 0));
+
+    if (cycleCurrentDisplay) {
+      cycleCurrentDisplay.textContent = `Ciclo: ${c.toLocaleString()} / ${maxC.toLocaleString()}`;
+    }
+    if (cycleTimeDisplay) {
+      cycleTimeDisplay.textContent = `${c.toLocaleString()} ns · ${(c / 1000).toFixed(3)} µs`;
+    }
+    if (cycleKpiQueued) cycleKpiQueued.textContent = (snap.queuedTotal || 0).toLocaleString();
+    if (cycleKpiInflight) cycleKpiInflight.textContent = (snap.inflightTotal || 0).toLocaleString();
+    if (cycleKpiStalledRouter) cycleKpiStalledRouter.textContent = (snap.stalledRouterTotal || 0).toLocaleString();
+    if (cycleKpiGpuCompute) cycleKpiGpuCompute.textContent = String((snap.stateCounts && snap.stateCounts.compute) || 0);
+    if (cycleKpiGpuNetwork) cycleKpiGpuNetwork.textContent = String((snap.stateCounts && snap.stateCounts.network) || 0);
+    if (cycleKpiGpuStall) cycleKpiGpuStall.textContent = String((snap.stateCounts && snap.stateCounts.stall) || 0);
+
+    if (cycleSlider) {
+      cycleSlider.value = String(c);
+    }
+    if (cycleJumpInput && document.activeElement !== cycleJumpInput) {
+      cycleJumpInput.value = String(c);
+    }
+    if (topologyCycleCanvas && topologyCycleCanvas.pinnedTarget) {
+      renderCycleInspector();
+    }
+  }
+
+  function setCycleEmptyState(titleMsg = null, detailMsg = null) {
+    pauseCyclePlayback();
+    currentCycleData = null;
+    loadedCycleKey = null;
+    if (topologyCycleCanvas) {
+      topologyCycleCanvas.setData(null);
+    }
+    if (topoCycleSimLabel) topoCycleSimLabel.textContent = "Sin simulación cargada";
+    if (topoCycleMetaTags) topoCycleMetaTags.innerHTML = "";
+    if (topoCycleWindowBadge) topoCycleWindowBadge.classList.add("hidden");
+    if (cycleCurrentDisplay) cycleCurrentDisplay.textContent = "Ciclo: 0 / 0";
+    if (cycleTimeDisplay) cycleTimeDisplay.textContent = "0 ns · 0.000 µs";
+    if (cycleKpiQueued) cycleKpiQueued.textContent = "0";
+    if (cycleKpiInflight) cycleKpiInflight.textContent = "0";
+    if (cycleKpiStalledRouter) cycleKpiStalledRouter.textContent = "0";
+    if (cycleKpiGpuCompute) cycleKpiGpuCompute.textContent = "0";
+    if (cycleKpiGpuNetwork) cycleKpiGpuNetwork.textContent = "0";
+    if (cycleKpiGpuStall) cycleKpiGpuStall.textContent = "0";
+    if (cycleSlider) {
+      cycleSlider.min = "0";
+      cycleSlider.max = "0";
+      cycleSlider.value = "0";
+    }
+    if (cycleJumpInput) {
+      cycleJumpInput.min = "0";
+      cycleJumpInput.max = "0";
+      cycleJumpInput.value = "0";
+    }
+    if (topoCycleEmptyNotice) {
+      if (titleMsg) {
+        const strong = topoCycleEmptyNotice.querySelector("strong");
+        if (strong) strong.textContent = titleMsg;
+      }
+      if (detailMsg) {
+        const p = topoCycleEmptyNotice.querySelector("p");
+        if (p) p.textContent = detailMsg;
+      }
+      topoCycleEmptyNotice.classList.remove("hidden");
+    }
+    updateCycleTransportButtons();
+  }
+
+  function updateCycleIterOptions(numIters) {
+    if (!topoCycleIterSelect) return;
+    const curVal = topoCycleIterSelect.value;
+    let html = `<option value="last">Última Iteración (Steady-State)</option>`;
+    if (numIters > 1) {
+      html += `<option value="all">Simulación Completa (${numIters} Iteraciones)</option>`;
+      for (let i = 1; i <= numIters; i++) {
+        html += `<option value="${i}">Iteración ${i}</option>`;
+      }
+    }
+    topoCycleIterSelect.innerHTML = html;
+    if (Array.from(topoCycleIterSelect.options).some(o => o.value === curVal)) {
+      topoCycleIterSelect.value = curVal;
+    } else {
+      topoCycleIterSelect.value = "last";
+    }
+  }
+
+  function updateCycleMetaTags(d) {
+    if (!topoCycleMetaTags) return;
+    const topo = (d.topology || "torus").toUpperCase();
+    const dims = d.net_dims ? `(${String(d.net_dims).trim().replace(/\s+/g, "x")})` : "";
+    const model = d.model || "mixtral";
+    const gpus = d.num_gpus || 8;
+    const totalPkts = d.total_packets || 0;
+    const loadedPkts = d.loaded_packets || 0;
+    const routing = d.routing || "dim_order";
+    const swMeta = formatSwitchingMeta(d.switching, d.vc_buf_size);
+
+    let tagsHtml = `
+      <span class="tag">${topo} ${dims}</span>
+      <span class="tag">${gpus} GPUs</span>
+      <span class="tag">${escapeHtml(model)}</span>
+      <span class="tag">Routing: ${escapeHtml(routing)}</span>
+      <span class="badge ${swMeta.cls}">${swMeta.short}</span>
+    `;
+    if (d.has_packet_data) {
+      const pktText = d.is_windowed
+        ? `${loadedPkts.toLocaleString()} / ${totalPkts.toLocaleString()} pkts (ventana)`
+        : `${totalPkts.toLocaleString()} paquetes`;
+      tagsHtml += `<span class="tag" style="color:var(--success);border-color:var(--success);">${pktText}</span>`;
+      if (d.has_exact_hops) {
+        tagsHtml += `<span class="badge badge-calc" title="Posicionamiento físico salto a salto con timestamps exactos de BookSim2">Hop_Cycles Exacto</span>`;
+      } else {
+        tagsHtml += `<span class="badge badge-neutral" title="Traza histórica sin Hop_Cycles: usa interpolación proporcional">Ruta Estimada</span>`;
+      }
+    } else {
+      tagsHtml += `<span class="tag" style="color:var(--warning);border-color:var(--warning);">Sin trazas de paquetes</span>`;
+    }
+    topoCycleMetaTags.innerHTML = tagsHtml;
+
+    if (topoCycleGraphTitle) {
+      topoCycleGraphTitle.textContent = `Reproducción Ciclo a Ciclo: ${topo} ${dims} — ${d.folder_name || "Simulación"}`;
+    }
+    if (topoCycleGraphSub) {
+      topoCycleGraphSub.textContent = d.has_packet_data
+        ? "Hover sobre cualquier GPU, bolita de paquete (amarilla = cola NIC, azul = en vuelo) o enlace físico para inspeccionar este ciclo."
+        : "Sin packet_tracking_debug.csv: se muestran los estados microarquitectónicos de GPU ciclo a ciclo.";
+    }
+    if (topoCycleWindowBadge) {
+      if (d.is_windowed) {
+        topoCycleWindowBadge.textContent = `Ventana: ${(d.window_start || 0).toLocaleString()} – ${(d.window_end || 0).toLocaleString()} c`;
+        topoCycleWindowBadge.title = `Simulación con ${totalPkts.toLocaleString()} paquetes. Se recarga automáticamente al navegar fuera de esta ventana.`;
+        topoCycleWindowBadge.classList.remove("hidden");
+      } else {
+        topoCycleWindowBadge.classList.add("hidden");
+      }
+    }
+  }
+
+  function scheduleWindowReloadIfNeeded(targetCycle, immediate = false) {
+    if (!currentCycleData || !currentCycleData.is_windowed) return;
+    const wStart = currentCycleData.window_start || 0;
+    const wEnd = currentCycleData.window_end || 0;
+    const maxC = currentCycleData.max_cycle || 0;
+
+    if (targetCycle >= wStart && targetCycle <= wEnd) return;
+
+    const resumeDir = cyclePlaybackDirection;
+    const halfBefore = 20000;
+    const halfAfter = 40000;
+    const nextStart = Math.max(0, targetCycle - halfBefore);
+    const nextEnd = Math.min(maxC, Math.max(nextStart + 1000, targetCycle + halfAfter));
+
+    if (cycleWindowReloadTimer !== null) {
+      clearTimeout(cycleWindowReloadTimer);
+      cycleWindowReloadTimer = null;
+    }
+
+    const triggerFetch = () => {
+      cycleWindowReloadTimer = null;
+      if (resumeDir !== 0) {
+        pauseCyclePlayback();
+      }
+      loadTopologyCycleView({
+        force: true,
+        windowStart: nextStart,
+        windowEnd: nextEnd,
+        targetCycle,
+        resumeDirection: resumeDir
+      });
+    };
+
+    if (immediate) {
+      triggerFetch();
+    } else {
+      cycleWindowReloadTimer = setTimeout(triggerFetch, 140);
+    }
+  }
+
+  function setPlaybackCycle(targetCycle, immediateWindowFetch = false) {
+    if (!currentCycleData || !topologyCycleCanvas) return;
+    const maxC = Math.max(0, Math.round(currentCycleData.max_cycle || 0));
+    const clamped = Math.max(0, Math.min(maxC, Math.round(targetCycle)));
+    topologyCycleCanvas.setCycle(clamped);
+    scheduleWindowReloadIfNeeded(clamped, immediateWindowFetch);
+  }
+
+  function startCyclePlayback(direction) {
+    if (!currentCycleData || !topologyCycleCanvas) return;
+    const maxC = Math.max(0, Math.round(currentCycleData.max_cycle || 0));
+    if (maxC <= 0) return;
+
+    if (direction > 0 && topologyCycleCanvas.currentCycle >= maxC) return;
+    if (direction < 0 && topologyCycleCanvas.currentCycle <= 0) return;
+
+    if (cyclePlaybackTimer !== null) {
+      clearInterval(cyclePlaybackTimer);
+      cyclePlaybackTimer = null;
+    }
+    cyclePlaybackDirection = direction > 0 ? 1 : -1;
+
+    const intervalMs = getCyclePlaybackIntervalMs();
+    cyclePlaybackTimer = setInterval(() => {
+      if (!currentCycleData || !topologyCycleCanvas) {
+        pauseCyclePlayback();
+        return;
+      }
+      const limit = Math.max(0, Math.round(currentCycleData.max_cycle || 0));
+      const next = topologyCycleCanvas.currentCycle + cyclePlaybackDirection;
+      if (cyclePlaybackDirection > 0 && next >= limit) {
+        setPlaybackCycle(limit, true);
+        pauseCyclePlayback();
+        return;
+      }
+      if (cyclePlaybackDirection < 0 && next <= 0) {
+        setPlaybackCycle(0, true);
+        pauseCyclePlayback();
+        return;
+      }
+      setPlaybackCycle(next, true);
+    }, intervalMs);
+
+    updateCycleTransportButtons();
+  }
+
+  async function loadTopologyCycleView(opts = {}) {
+    if (!topologyCycleCanvas) return;
+    const {
+      force = false,
+      checkActive = false,
+      windowStart = null,
+      windowEnd = null,
+      targetCycle = null,
+      resumeDirection = 0
+    } = opts;
+
+    if (!currentStagingFolder && checkActive) {
+      try {
+        const res = await fetch("/api/results/active");
+        if (res.ok) {
+          const act = await res.json();
+          if (act.active && act.folder_name) {
+            currentStagingFolder = act.folder_name;
+            currentResultsSource = act.source || "staging";
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!currentStagingFolder) {
+      setCycleEmptyState(
+        "Sin simulación cargada para reproducción ciclo a ciclo",
+        "Ejecuta una simulación en la Pestaña 1 o abre una simulación guardada desde el Historial (Pestaña 3) para inspeccionar el tráfico NoC ciclo a ciclo."
+      );
+      return;
+    }
+
+    const source = currentResultsSource || "staging";
+    const folder = currentStagingFolder;
+    const iteration = topoCycleIterSelect ? topoCycleIterSelect.value : "last";
+    const cacheKey = `${source}|${folder}|${iteration}`;
+
+    if (!force && windowStart === null && windowEnd === null && loadedCycleKey === cacheKey && currentCycleData) {
+      topologyCycleCanvas.resizeAndRender();
+      updateCycleTransportButtons();
+      return;
+    }
+
+    if (targetCycle === null) {
+      pauseCyclePlayback();
+    }
+
+    const mySeq = ++cycleFetchSeq;
+    if (topoCycleSimLabel) {
+      topoCycleSimLabel.textContent = `${folder} (cargando...)`;
+    }
+
+    let url = `/api/results/topology_cycle_playback?source=${encodeURIComponent(source)}&folder=${encodeURIComponent(folder)}&iteration=${encodeURIComponent(iteration)}`;
+    if (windowStart !== null && windowEnd !== null) {
+      url += `&window_start=${encodeURIComponent(Math.round(windowStart))}&window_end=${encodeURIComponent(Math.round(windowEnd))}`;
+    }
+
+    try {
+      const res = await fetch(url);
+      if (mySeq !== cycleFetchSeq) return; // superseded by newer request
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        setCycleEmptyState(
+          "No se pudieron cargar los datos ciclo a ciclo",
+          errPayload.error || `Error HTTP ${res.status}`
+        );
+        return;
+      }
+
+      const data = await res.json();
+      if (mySeq !== cycleFetchSeq) return;
+      if (data.error) {
+        setCycleEmptyState("No se pudieron cargar los datos ciclo a ciclo", data.error);
+        return;
+      }
+
+      currentCycleData = data;
+      loadedCycleKey = cacheKey;
+
+      if (topoCycleEmptyNotice) topoCycleEmptyNotice.classList.add("hidden");
+      if (topoCycleSimLabel) topoCycleSimLabel.textContent = folder;
+      updateCycleIterOptions(data.num_iterations || 1);
+      updateCycleMetaTags(data);
+
+      const maxC = Math.max(0, Math.round(data.max_cycle || 0));
+      if (cycleSlider) {
+        cycleSlider.min = "0";
+        cycleSlider.max = String(maxC);
+      }
+      if (cycleJumpInput) {
+        cycleJumpInput.min = "0";
+        cycleJumpInput.max = String(maxC);
+      }
+
+      const keepCycle = targetCycle !== null;
+      if (keepCycle) {
+        topologyCycleCanvas.currentCycle = Math.max(0, Math.min(maxC, Math.round(targetCycle)));
+      }
+      topologyCycleCanvas.setData(data, keepCycle);
+      updateCycleTransportButtons();
+
+      if (resumeDirection !== 0) {
+        startCyclePlayback(resumeDirection);
+      }
+    } catch (err) {
+      if (mySeq !== cycleFetchSeq) return;
+      console.error("Error cargando reproducción ciclo a ciclo:", err);
+      setCycleEmptyState(
+        "Error de conexión con el servidor GUI",
+        err.message || "Verifica que el servidor esté en ejecución."
+      );
+    }
+  }
+
+  function switchTopologySubview(subview) {
+    activeTopoSubview = subview === "cycle" ? "cycle" : "global";
+    const isCycle = activeTopoSubview === "cycle";
+
+    if (btnTopoSubviewGlobal) {
+      btnTopoSubviewGlobal.classList.toggle("active", !isCycle);
+      btnTopoSubviewGlobal.setAttribute("aria-selected", !isCycle ? "true" : "false");
+    }
+    if (btnTopoSubviewCycle) {
+      btnTopoSubviewCycle.classList.toggle("active", isCycle);
+      btnTopoSubviewCycle.setAttribute("aria-selected", isCycle ? "true" : "false");
+    }
+    if (topoSubviewGlobal) topoSubviewGlobal.classList.toggle("hidden", isCycle);
+    if (topoSubviewCycle) topoSubviewCycle.classList.toggle("hidden", !isCycle);
+
+    if (isCycle) {
+      loadTopologyCycleView({ checkActive: true });
+      setTimeout(() => {
+        if (topologyCycleCanvas) topologyCycleCanvas.resizeAndRender();
+      }, 50);
+    } else {
+      pauseCyclePlayback();
+      loadTopologyView();
+      setTimeout(() => {
+        if (topologyCanvas && topologyCanvas.data) topologyCanvas.resizeAndRender();
+      }, 50);
+    }
+  }
+
+  if (btnTopoSubviewGlobal) {
+    btnTopoSubviewGlobal.addEventListener("click", () => switchTopologySubview("global"));
+  }
+  if (btnTopoSubviewCycle) {
+    btnTopoSubviewCycle.addEventListener("click", () => switchTopologySubview("cycle"));
+  }
+
+  if (btnTopoCycleLoadActive) {
+    btnTopoCycleLoadActive.addEventListener("click", () => {
+      loadTopologyCycleView({ force: true, checkActive: true });
+    });
+  }
+
+  if (topoCycleIterSelect) {
+    topoCycleIterSelect.addEventListener("change", () => {
+      pauseCyclePlayback();
+      loadTopologyCycleView({ force: true });
+    });
+  }
+
+  if (btnCyclePlay) {
+    btnCyclePlay.addEventListener("click", () => startCyclePlayback(1));
+  }
+  if (btnCycleReverse) {
+    btnCycleReverse.addEventListener("click", () => startCyclePlayback(-1));
+  }
+  if (btnCyclePause) {
+    btnCyclePause.addEventListener("click", () => pauseCyclePlayback());
+  }
+  if (btnCycleStop) {
+    btnCycleStop.addEventListener("click", () => stopCyclePlayback());
+  }
+  if (btnCycleJumpBack) {
+    btnCycleJumpBack.addEventListener("click", () => {
+      if (!currentCycleData || !topologyCycleCanvas) return;
+      setPlaybackCycle(topologyCycleCanvas.currentCycle - CYCLE_JUMP_STEP, true);
+    });
+  }
+  if (btnCycleJumpFwd) {
+    btnCycleJumpFwd.addEventListener("click", () => {
+      if (!currentCycleData || !topologyCycleCanvas) return;
+      setPlaybackCycle(topologyCycleCanvas.currentCycle + CYCLE_JUMP_STEP, true);
+    });
+  }
+
+  if (cyclePlaySpeedSelect) {
+    cyclePlaySpeedSelect.addEventListener("change", () => {
+      if (cyclePlaybackTimer !== null && cyclePlaybackDirection !== 0) {
+        startCyclePlayback(cyclePlaybackDirection);
+      }
+    });
+  }
+
+  if (cycleSlider) {
+    cycleSlider.addEventListener("input", (e) => {
+      if (!currentCycleData || !topologyCycleCanvas) return;
+      const val = parseInt(e.target.value, 10);
+      if (!isNaN(val)) {
+        setPlaybackCycle(val, false);
+      }
+    });
+    cycleSlider.addEventListener("change", (e) => {
+      if (!currentCycleData || !topologyCycleCanvas) return;
+      const val = parseInt(e.target.value, 10);
+      if (!isNaN(val)) {
+        setPlaybackCycle(val, true);
+      }
+    });
+  }
+
+  if (cycleJumpInput) {
+    const commitJumpInput = () => {
+      if (!currentCycleData || !topologyCycleCanvas) return;
+      const val = parseInt(cycleJumpInput.value, 10);
+      if (!isNaN(val)) {
+        setPlaybackCycle(val, true);
+      }
+    };
+    cycleJumpInput.addEventListener("change", commitJumpInput);
+    cycleJumpInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitJumpInput();
+      }
+    });
+  }
+
+  updateCycleTransportButtons();
 
   // =========================================================================
   // Initialization
