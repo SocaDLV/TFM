@@ -288,6 +288,14 @@ TrafficManager::TrafficManager( const Configuration &config, const vector<Networ
     _requestsOutstanding.resize(_nodes);
 
     _hold_switch_for_packet = config.GetInt("hold_switch_for_packet");
+    string const switching = config.GetStr("switching");
+    if(switching == "wormhole") {
+        _vct = false;
+    } else if(switching == "vct") {
+        _vct = true;
+    } else {
+        Error("Unknown switching mode: " + switching);
+    }
 
     // ============ Simulation parameters ============ 
 
@@ -857,6 +865,7 @@ void TrafficManager::_GeneratePacket( int source, int stype,
         f->id     = _cur_id++;
         assert(_cur_id);
         f->pid    = pid;
+        f->packet_size = size;
         f->watch  = watch | (gWatchOut && (_flits_to_watch.count(f->id) > 0));
         f->subnetwork = subnetwork;
         f->src    = source;
@@ -1114,10 +1123,21 @@ void TrafficManager::_Step( )
                                            << "  Output VC " << vc << " is busy." << endl;
                             }
                         } else {
-                            if(dest_buf->IsFullFor(vc)) {
+                            if(_vct && (cf->packet_size > dest_buf->LimitFor(vc))) {
+                                ostringstream err;
+                                err << "VCT mode requires vc_buf_size >= packet_size (VC " << vc
+                                    << " limit=" << dest_buf->LimitFor(vc)
+                                    << ", packet_size=" << cf->packet_size << ").";
+                                Error(err.str());
+                            }
+                            bool const insufficient_space = _vct
+                                ? (dest_buf->AvailableFor(vc) < cf->packet_size)
+                                : dest_buf->IsFullFor(vc);
+                            if(insufficient_space) {
                                 if(cf->watch) {
                                     *gWatchOut << GetSimTime() << " | " << FullName() << " | "
-                                               << "  Output VC " << vc << " is full." << endl;
+                                               << "  Output VC " << vc
+                                               << (_vct ? " lacks packet-level VCT credits." : " is full.") << endl;
                                 }
                             } else {
                                 if(cf->watch) {
@@ -1138,7 +1158,10 @@ void TrafficManager::_Step( )
                                    << "." << endl;
                     }
                 } else {
-                    if(dest_buf->IsFullFor(cf->vc)) {
+                    bool const blocked = (_vct && cf->head)
+                        ? (dest_buf->AvailableFor(cf->vc) < cf->packet_size)
+                        : dest_buf->IsFullFor(cf->vc);
+                    if(blocked) {
                         if(cf->watch) {
                             *gWatchOut << GetSimTime() << " | " << FullName() << " | "
                                        << "Selected output VC " << cf->vc
@@ -1182,7 +1205,7 @@ void TrafficManager::_Step( )
                         f->la_route_set.Clear();
                     }
 
-                    dest_buf->TakeBuffer(f->vc);
+                    dest_buf->TakeBuffer(f->vc, 0, f->packet_size);
                     _last_vc[n][subnet][c] = f->vc;
                 }
 	

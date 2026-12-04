@@ -14,6 +14,7 @@ import threading
 import time
 import math
 import re
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -177,6 +178,29 @@ class SimulationRunner:
                 "memoria simétrica TMA/IBGDA de One-Sided DeepEP. Usa Two-Sided NCCL."
             )
 
+        switching = str(params.get("switching", "wormhole")).strip().lower()
+        if switching not in ("wormhole", "vct"):
+            raise ValueError(
+                f"Modo de conmutación no válido: '{switching}'. Valores soportados: 'wormhole' o 'vct'."
+            )
+
+        try:
+            vc_buf_size = int(params.get("vc_buf_size", 8))
+        except (TypeError, ValueError):
+            raise ValueError("El tamaño de buffer VC (vc_buf_size) debe ser un entero válido.")
+
+        if vc_buf_size < 2 or vc_buf_size > 128:
+            raise ValueError(
+                f"Tamaño de buffer VC fuera de rango ({vc_buf_size}). Debe estar entre 2 y 128 flits."
+            )
+
+        # Guardrail 6: Virtual Cut-Through requires buffer depth >= 9 flits (MTU=256B + Header=24B -> 9 flits)
+        if switching == "vct" and vc_buf_size < 9:
+            raise ValueError(
+                f"Virtual Cut-Through (VCT) requiere vc_buf_size >= 9 flits para alojar un paquete completo "
+                f"de 288 B (MTU=256 B + Header=24 B = 280 B -> 9 flits). Valor recibido: {vc_buf_size} flits."
+            )
+
         return {
             "model": model,
             "net_dims": net_dims,
@@ -184,6 +208,8 @@ class SimulationRunner:
             "topology": topology,
             "vcs": vcs,
             "routing": str(params.get("routing", "dim_order")).strip(),
+            "switching": switching,
+            "vc_buf_size": vc_buf_size,
             "batch_size": int(params.get("batch_size", 32)),
             "input_len": int(params.get("input_len", 1024)),
             "output_len": int(params.get("output_len", 2)),
@@ -267,6 +293,8 @@ class SimulationRunner:
         topology = params["topology"]
         vcs = params["vcs"]
         routing = params["routing"]
+        switching = params.get("switching", "wormhole")
+        vc_buf_size = params.get("vc_buf_size", 8)
 
         booksim_cfg_path = target_dir / "test.cfg"
         anynet_local_copy = None
@@ -302,6 +330,8 @@ class SimulationRunner:
                 f.write(f"network_file = {anynet_file_path};\n")
                 f.write("routing_function = min;\n")
                 f.write(f"num_vcs = {vcs};\n")
+                f.write(f"switching = {switching};\n")
+                f.write(f"vc_buf_size = {vc_buf_size};\n")
                 f.write("injection_rate = 0.0;\n")
         else:
             k_str = str(net_dims[0])
@@ -311,6 +341,8 @@ class SimulationRunner:
                 f.write(f"n = {n_dims};\n")
                 f.write(f"routing_function = {routing};\n")
                 f.write(f"num_vcs = {vcs};\n")
+                f.write(f"switching = {switching};\n")
+                f.write(f"vc_buf_size = {vc_buf_size};\n")
                 f.write("injection_rate = 0.0;\n")
 
         parallel_str = "on" if params["parallel"] else "off"
@@ -407,9 +439,11 @@ log:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             tp_suffix = f"_tp{params['tensor_degree']}" if params["tensor_degree"] > 1 else ""
             skew_suffix = f"_skew{params['skewness']}" if params["skewness"] > 0.0 else ""
+            sw_suffix = f"_{params['switching']}" if params.get("switching", "wormhole") != "wormhole" else ""
+            buf_suffix = f"_buf{params['vc_buf_size']}" if params.get("vc_buf_size", 8) != 8 else ""
             folder_name = (
                 f"{params['model']}_{dims_str}dev_{params['topology']}"
-                f"{tp_suffix}_bs{params['batch_size']}{skew_suffix}_{timestamp}"
+                f"{sw_suffix}{buf_suffix}{tp_suffix}_bs{params['batch_size']}{skew_suffix}_{timestamp}"
             )
 
             staging_dir = self.staging_root / folder_name
@@ -420,19 +454,44 @@ log:
                 self.staging_folder_name = folder_name
                 self.staging_dir = staging_dir
 
-            # 2. Generar configuraciones
+            # 2. Generar configuraciones y metadatos iniciales
             self._generate_configs(params, staging_dir)
 
-            # Escribir command.txt
+            initial_meta = {
+                "folder_name": folder_name,
+                "label": "",
+                "model": params["model"],
+                "topology": params["topology"],
+                "net_dims": " ".join(map(str, params["net_dims"])),
+                "num_gpus": params["total_devices"],
+                "vcs": params["vcs"],
+                "routing": params["routing"],
+                "switching": params["switching"],
+                "vc_buf_size": params["vc_buf_size"],
+                "batch_size": params["batch_size"],
+                "input_len": params["input_len"],
+                "output_len": params["output_len"],
+                "iter": params["iter"],
+                "tensor_degree": params["tensor_degree"],
+                "skewness": params["skewness"],
+                "gpu_gen": params["gpu_gen"],
+                "comm_protocol": params["comm_protocol"],
+                "data_mode": params["data_mode"],
+            }
+            with open(staging_dir / "gui_metadata.json", "w", encoding="utf-8") as mf:
+                json.dump(initial_meta, mf, indent=2, ensure_ascii=False)
+
+            # Escribir command.txt (registro reproducible de parámetros)
             net_dims_str = " ".join(map(str, params["net_dims"]))
             cmd_preview = (
-                f"python run_sim.py --model {params['model']} --net_dims {net_dims_str} "
-                f"--topology {params['topology']} --vcs {params['vcs']} --routing {params['routing']} "
-                f"--batch_size {params['batch_size']} --input_len {params['input_len']} "
-                f"--output_len {params['output_len']} --iter {params['iter']} "
-                f"--tensor_degree {params['tensor_degree']} --skewness {params['skewness']} "
-                f"--gpu_gen {params['gpu_gen']} --comm_protocol {params['comm_protocol']} "
-                f"--data_mode {params['data_mode']}"
+                f"GUI Run -> model={params['model']} net_dims='{net_dims_str}' "
+                f"topology={params['topology']} vcs={params['vcs']} routing={params['routing']} "
+                f"switching={params['switching']} vc_buf_size={params['vc_buf_size']} "
+                f"batch_size={params['batch_size']} input_len={params['input_len']} "
+                f"output_len={params['output_len']} iter={params['iter']} "
+                f"tp={params['tensor_degree']} skewness={params['skewness']} "
+                f"gpu_gen={params['gpu_gen']} comm_protocol={params['comm_protocol']} "
+                f"data_mode={params['data_mode']}"
             )
             with open(staging_dir / "command.txt", "w", encoding="utf-8") as cf:
                 cf.write(cmd_preview + "\n")
@@ -457,7 +516,8 @@ log:
                 self.log_lines.append(f"Iniciando Co-Simulación en Staging: {folder_name}")
                 self.log_lines.append(
                     f"Hardware: {params['gpu_gen']} | Protocolo MoE: {params['comm_protocol']} | "
-                    f"Red: {dims_str} {params['topology'].upper()} (VCs={params['vcs']}, {params['routing']})"
+                    f"Red: {dims_str} {params['topology'].upper()} "
+                    f"(VCs={params['vcs']}, {params['routing']}, switching={params['switching']}, vc_buf_size={params['vc_buf_size']})"
                 )
                 self.log_lines.append(
                     f"🧩 Paralelismo: Tensor Parallelism (TP) = {params['tensor_degree']} | "

@@ -87,6 +87,7 @@ public:
             Flit *f = Flit::New();
             f->id = _cur_id++;
             f->pid = pid;
+            f->packet_size = size_in_flits;
             f->watch = false;
             f->subnetwork = 0;
             f->src = src;

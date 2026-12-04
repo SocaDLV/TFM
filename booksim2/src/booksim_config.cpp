@@ -128,6 +128,7 @@ BookSimConfig::BookSimConfig( )
   _int_map["vc_shuffle_requests"] = 0; // rearrange VC allocator requests to avoid unfairness
 
   _int_map["hold_switch_for_packet"] = 0; // hold a switch config for the entire packet
+  AddStrField( "switching", "wormhole" ); // packet switching mode: "wormhole" or "vct"
 
   _int_map["input_speedup"]     = 1;  // expansion of input ports into crossbar
   _int_map["output_speedup"]    = 1;  // expansion of output ports into crossbar

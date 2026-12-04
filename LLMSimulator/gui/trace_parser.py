@@ -782,6 +782,8 @@ def get_simulation_summary(folder_path, iteration="last"):
         "num_gpus": gpu_count,
         "vcs": 4,
         "routing": "dim_order",
+        "switching": "wormhole",
+        "vc_buf_size": 8,
         "batch_size": 32,
         "input_len": 1024,
         "output_len": 2,
@@ -855,6 +857,14 @@ def get_simulation_summary(folder_path, iteration="last"):
                         net_file = line.split("=")[1].replace(";", "").strip()
                     elif line.startswith("routing_function"):
                         metadata["routing"] = line.split("=")[1].replace(";", "").strip()
+                    elif line.startswith("switching"):
+                        raw_sw = line.split("=")[1].replace(";", "").strip().lower()
+                        metadata["switching"] = "vct" if raw_sw == "vct" else "wormhole"
+                    elif line.startswith("vc_buf_size"):
+                        try:
+                            metadata["vc_buf_size"] = int(line.split("=")[1].replace(";", "").strip())
+                        except ValueError:
+                            pass
                     elif line.startswith("num_vcs"):
                         metadata["vcs"] = int(line.split("=")[1].replace(";", "").strip())
                     elif line.startswith("k =") or line.startswith("k="):
@@ -2792,6 +2802,8 @@ def get_topology_traffic_data(folder_path=None, iteration="last", op_filter="all
             "tensor_degree": preview_params.get("tensor_degree", 1),
             "vcs": preview_params.get("vcs", 4),
             "routing": preview_params.get("routing", "dim_order"),
+            "switching": preview_params.get("switching", "wormhole"),
+            "vc_buf_size": preview_params.get("vc_buf_size", 8),
             "gpu_gen": preview_params.get("gpu_gen", "B100"),
             "comm_protocol": preview_params.get("comm_protocol", "two_sided_nccl"),
             "num_iterations": 1,
@@ -3145,6 +3157,8 @@ def get_topology_traffic_data(folder_path=None, iteration="last", op_filter="all
         "tensor_degree": meta.get("tensor_degree", 1),
         "vcs": meta.get("vcs", 4),
         "routing": meta.get("routing", "dim_order"),
+        "switching": meta.get("switching", "wormhole"),
+        "vc_buf_size": meta.get("vc_buf_size", 8),
         "gpu_gen": meta.get("gpu_gen", "B100"),
         "comm_protocol": meta.get("comm_protocol", "two_sided_nccl"),
         "num_iterations": num_iters,

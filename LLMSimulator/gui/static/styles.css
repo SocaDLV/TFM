@@ -403,14 +403,27 @@ pre {
    ========================================================================== */
 .config-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 10px;
+  align-items: stretch;
+}
+
+@media (max-width: 1220px) {
+  .config-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .config-grid .nic-card {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 960px) {
   .config-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .config-grid .nic-card {
+    grid-column: auto;
   }
 }
 
@@ -689,6 +702,168 @@ input[type="number"].num-sm,
   font-size: 11px;
   color: var(--text-muted);
   margin-left: 4px;
+}
+
+/* VC Buffer Quick Presets */
+.buf-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.btn-buf-preset {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--radius-badge);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-buf-preset:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.btn-buf-preset.active {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+/* NIC Card (Under Construction) */
+.nic-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.badge-construction {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border-radius: var(--radius-badge);
+}
+
+.nic-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+}
+
+.nic-status-banner {
+  background-color: var(--warning-soft);
+  border: 1px dashed var(--warning-border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nic-status-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--warning);
+  letter-spacing: -0.01em;
+}
+
+.nic-status-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.nic-specs-section {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nic-specs-heading {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.nic-specs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nic-spec-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.nic-spec-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.nic-spec-row dt {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.nic-spec-row dd {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.nic-roadmap-note {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Guardrail Inline Quick-Action Buttons */
+.guardrail-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.btn-guardrail-fix {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-badge);
+  border: 1px solid var(--accent-border);
+  background-color: var(--bg-surface);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-guardrail-fix:hover {
+  background-color: var(--accent);
+  color: #ffffff;
 }
 
 /* ==========================================================================

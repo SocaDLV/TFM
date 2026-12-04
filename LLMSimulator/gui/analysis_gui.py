@@ -135,6 +135,8 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
         "num_gpus": gpu_count,
         "vcs": 4,
         "routing": "dim_order",
+        "switching": "wormhole",
+        "vc_buf_size": 8,
         "batch_size": 32,
         "tensor_degree": 1,
         "skewness": 0.0,
@@ -153,6 +155,10 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
                     meta["label"] = saved["label"]
                 if "saved_at" in saved and saved["saved_at"]:
                     meta["saved_at"] = saved["saved_at"]
+                if "switching" in saved and saved["switching"]:
+                    meta["switching"] = str(saved["switching"]).strip().lower()
+                if "vc_buf_size" in saved and saved["vc_buf_size"] is not None:
+                    meta["vc_buf_size"] = int(saved["vc_buf_size"])
         except Exception:
             pass
 
@@ -201,6 +207,14 @@ def _extract_lightweight_meta(folder_path, is_staging=False, date_display="N/A",
                         net_file = line.split("=")[1].replace(";", "").strip()
                     elif line.startswith("routing_function"):
                         meta["routing"] = line.split("=")[1].replace(";", "").strip()
+                    elif line.startswith("switching"):
+                        raw_sw = line.split("=")[1].replace(";", "").strip().lower()
+                        meta["switching"] = "vct" if raw_sw == "vct" else "wormhole"
+                    elif line.startswith("vc_buf_size"):
+                        try:
+                            meta["vc_buf_size"] = int(line.split("=")[1].replace(";", "").strip())
+                        except ValueError:
+                            pass
                     elif line.startswith("num_vcs"):
                         meta["vcs"] = int(line.split("=")[1].replace(";", "").strip())
                     elif line.startswith("k =") or line.startswith("k="):
@@ -374,9 +388,13 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
         skew = summary.get("skewness", meta.get("skewness", 0.0))
         gpu_gen = summary.get("gpu_gen", meta.get("gpu_gen", "B100"))
         comm_protocol = summary.get("comm_protocol", meta.get("comm_protocol", "two_sided_nccl"))
+        switching = summary.get("switching", meta.get("switching", "wormhole"))
+        vc_buf_size = summary.get("vc_buf_size", meta.get("vc_buf_size", 8))
         net_dims = str(summary.get("net_dims", meta.get("net_dims", str(gpus))))
 
         proto_tag = "DeepEP" if comm_protocol == "one_sided_deepep" else "NCCL"
+        sw_tag = "VCT" if str(switching).lower() == "vct" else "WH"
+        sw_buf_tag = f"{sw_tag}·{vc_buf_size}f"
         tp_str = f", TP={tp}" if tp > 1 else ""
         skew_str = f", Skew={skew}" if skew > 0.0 else ""
         topo_label = topo.capitalize()
@@ -384,7 +402,7 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
             topo_label = f"{topo.capitalize()} ({net_dims.replace(' ', 'x')})"
         elif "x" in net_dims:
             topo_label = f"{topo.capitalize()} ({net_dims})"
-        compact_label = f"{model_name} {gpus}dev {topo_label} [{proto_tag}] (BS={bs}{tp_str}{skew_str})"
+        compact_label = f"{model_name} {gpus}dev {topo_label} [{proto_tag} · {sw_buf_tag}] (BS={bs}{tp_str}{skew_str})"
         if custom_label:
             compact_label = f"{custom_label}\n[{compact_label}]"
 
@@ -399,6 +417,8 @@ def compare_simulations(sim_specs, semilog=False, base_results_dir=None, base_st
             "net_dims": summary.get("net_dims", str(gpus)),
             "num_gpus": gpus,
             "vcs": vcs,
+            "switching": switching,
+            "vc_buf_size": vc_buf_size,
             "gpu_gen": gpu_gen,
             "comm_protocol": comm_protocol,
             "batch_size": bs,

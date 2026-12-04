@@ -59,6 +59,7 @@ public:
 
   int  id;
   int  pid;
+  int  packet_size;
 
   bool record;
 

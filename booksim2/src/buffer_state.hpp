@@ -45,7 +45,7 @@ class BufferState : public Module {
     BufferPolicy(Configuration const & config, BufferState * parent, 
 		 const string & name);
     virtual void SetMinLatency(int min_latency) {}
-    virtual void TakeBuffer(int vc = 0);
+    virtual void TakeBuffer(int vc = 0, int packet_size = 0);
     virtual void SendingFlit(Flit const * const f);
     virtual void FreeSlotFor(int vc = 0);
     virtual bool IsFullFor(int vc = 0) const = 0;
@@ -71,6 +71,7 @@ class BufferState : public Module {
   class SharedBufferPolicy : public BufferPolicy {
   protected:
     int _buf_size;
+    bool _vct;
     vector<int> _private_buf_vc_map;
     vector<int> _private_buf_size;
     vector<int> _private_buf_occupancy;
@@ -81,6 +82,7 @@ class BufferState : public Module {
   public:
     SharedBufferPolicy(Configuration const & config, BufferState * parent, 
 		       const string & name);
+    virtual void TakeBuffer(int vc = 0, int packet_size = 0);
     virtual void SendingFlit(Flit const * const f);
     virtual void FreeSlotFor(int vc = 0);
     virtual bool IsFullFor(int vc = 0) const;
@@ -97,7 +99,7 @@ class BufferState : public Module {
     LimitedSharedBufferPolicy(Configuration const & config, 
 			      BufferState * parent,
 			      const string & name);
-    virtual void TakeBuffer(int vc = 0);
+    virtual void TakeBuffer(int vc = 0, int packet_size = 0);
     virtual void SendingFlit(Flit const * const f);
     virtual bool IsFullFor(int vc = 0) const;
     virtual int AvailableFor(int vc = 0) const;
@@ -109,7 +111,7 @@ class BufferState : public Module {
     DynamicLimitedSharedBufferPolicy(Configuration const & config, 
 				     BufferState * parent,
 				     const string & name);
-    virtual void TakeBuffer(int vc = 0);
+    virtual void TakeBuffer(int vc = 0, int packet_size = 0);
     virtual void SendingFlit(Flit const * const f);
   };
   
@@ -118,7 +120,7 @@ class BufferState : public Module {
     ShiftingDynamicLimitedSharedBufferPolicy(Configuration const & config, 
 					     BufferState * parent,
 					     const string & name);
-    virtual void TakeBuffer(int vc = 0);
+    virtual void TakeBuffer(int vc = 0, int packet_size = 0);
     virtual void SendingFlit(Flit const * const f);
   };
   
@@ -189,7 +191,7 @@ public:
   void ProcessCredit( Credit const * const c );
   void SendingFlit( Flit const * const f );
 
-  void TakeBuffer( int vc = 0, int tag = 0 );
+  void TakeBuffer( int vc = 0, int tag = 0, int packet_size = 0 );
 
   inline bool IsFull() const {
     assert(_occupancy <= _size);

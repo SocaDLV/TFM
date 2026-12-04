@@ -55,6 +55,7 @@ class IQRouter : public Router {
   bool _vc_busy_when_full;
   bool _vc_prioritize_empty;
   bool _vc_shuffle_requests;
+  bool _vct;
 
   bool _speculative;
   bool _spec_check_elig;

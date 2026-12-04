@@ -119,6 +119,7 @@ protected:
   bool _empty_network;
 
   bool _hold_switch_for_packet;
+  bool _vct;
 
   // ============ physical sub-networks ==========
 

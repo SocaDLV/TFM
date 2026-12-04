@@ -2011,6 +2011,7 @@ src/hardware/CMakeFiles/hardware.dir/cluster.cpp.o: /home/igilolt/Escritorio/TFM
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/stat.h \
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/model/model_config.h \
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/base.h \
+  /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/communication.h \
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/module.h \
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/module_graph.h \
   /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/status.h \
@@ -2207,6 +2208,7 @@ src/hardware/CMakeFiles/hardware.dir/cluster.cpp.o: /home/igilolt/Escritorio/TFM
   /usr/include/c++/15/bits/uniform_int_dist.h \
   /usr/include/c++/15/bits/unique_ptr.h \
   /usr/include/c++/15/bits/unordered_map.h \
+  /usr/include/c++/15/bits/unordered_set.h \
   /usr/include/c++/15/bits/uses_allocator.h \
   /usr/include/c++/15/bits/uses_allocator_args.h \
   /usr/include/c++/15/bits/utility.h \
@@ -2284,6 +2286,7 @@ src/hardware/CMakeFiles/hardware.dir/cluster.cpp.o: /home/igilolt/Escritorio/TFM
   /usr/include/c++/15/type_traits \
   /usr/include/c++/15/typeinfo \
   /usr/include/c++/15/unordered_map \
+  /usr/include/c++/15/unordered_set \
   /usr/include/c++/15/vector \
   /usr/include/c++/15/x86_64-redhat-linux/bits/atomic_word.h \
   /usr/include/c++/15/x86_64-redhat-linux/bits/basic_file.h \
@@ -4660,6 +4663,8 @@ src/hardware/CMakeFiles/hardware.dir/node.cpp.o: /home/igilolt/Escritorio/TFM/LL
 
 /home/igilolt/Escritorio/TFM/LLMSimulator/src/hardware/executor.cpp:
 
+/usr/include/c++/15/bits/unordered_set.h:
+
 /home/igilolt/Escritorio/TFM/LLMSimulator/src/scheduler/scheduler.h:
 
 /home/igilolt/Escritorio/TFM/LLMSimulator/src/module/module_graph.h:
@@ -4739,6 +4744,8 @@ src/hardware/CMakeFiles/hardware.dir/node.cpp.o: /home/igilolt/Escritorio/TFM/LL
 /usr/include/c++/15/tr1/gamma.tcc:
 
 /usr/include/c++/15/tr1/exp_integral.tcc:
+
+/usr/include/c++/15/unordered_set:
 
 /usr/include/c++/15/tr1/beta_function.tcc:
 
@@ -5199,6 +5206,8 @@ src/hardware/CMakeFiles/hardware.dir/node.cpp.o: /home/igilolt/Escritorio/TFM/LL
 /usr/include/c++/15/codecvt:
 
 /usr/include/bits/iscanonical.h:
+
+/home/igilolt/Escritorio/TFM/LLMSimulator/src/module/communication.h:
 
 /usr/include/bits/syscall.h:
 

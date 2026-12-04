@@ -53,7 +53,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const gpuCountPill = document.getElementById("gpu-count-pill");
   const anynetNotePill = document.getElementById("anynet-note-pill");
   const cfgRouting = document.getElementById("cfg-routing");
+  const cfgSwitching = document.getElementById("cfg-switching");
   const cfgVcs = document.getElementById("cfg-vcs");
+  const cfgVcBufSize = document.getElementById("cfg-vc-buf-size");
+  const bufPresetButtons = document.querySelectorAll(".btn-buf-preset");
   const cfgCommProtocol = document.getElementById("cfg-comm-protocol");
   const commProtocolHint = document.getElementById("comm-protocol-hint");
   const cfgDebugPids = document.getElementById("cfg-debug-pids");
@@ -345,14 +348,49 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // 5. Evaluate Guardrails
     const vcs = parseInt(cfgVcs.value, 10) || 1;
+    const switching = cfgSwitching ? cfgSwitching.value : "wormhole";
+    const vcBufSize = cfgVcBufSize ? parseInt(cfgVcBufSize.value, 10) : 8;
     const tp = parseInt(cfgTp.value, 10) || 1;
     const batchSize = parseInt(cfgBatchSize.value, 10) || 1;
     const inputLen = parseInt(cfgInputLen.value, 10) || 1024;
     const outputLen = parseInt(cfgOutputLen.value, 10) || 2;
     const iter = parseInt(cfgIter.value, 10) || 2;
 
+    // Sync active highlight on VC buffer preset pills
+    if (bufPresetButtons && bufPresetButtons.length > 0) {
+      bufPresetButtons.forEach(btn => {
+        const presetVal = parseInt(btn.getAttribute("data-buf"), 10);
+        btn.classList.toggle("active", presetVal === vcBufSize);
+      });
+    }
+
     const blockingErrors = [];
     const warnings = [];
+
+    // Blocking Error 0: VC Buffer Size range & VCT packet-level requirement
+    if (isNaN(vcBufSize) || vcBufSize < 2 || vcBufSize > 128) {
+      blockingErrors.push({
+        title: "Tamaño de Buffer VC Fuera de Rango",
+        message: "El parámetro vc_buf_size debe ser un entero entre 2 y 128 flits por canal virtual."
+      });
+    } else if (switching === "vct" && vcBufSize < 9) {
+      blockingErrors.push({
+        title: "Buffer VC Insuficiente para Virtual Cut-Through (VCT)",
+        message: `VCT requiere vc_buf_size >= 9 flits para alojar un paquete completo de 288 B (MTU=256 B + Header=24 B → 9 flits). Valor actual: ${vcBufSize} flits.`,
+        actions: [
+          { label: "Ajustar a 18 flits (2 pkts/VC · A/B)", buf: 18 },
+          { label: "9 flits (1 pkt/VC)", buf: 9 }
+        ]
+      });
+    } else if (switching === "vct" && vcBufSize >= 9 && vcBufSize < 18) {
+      warnings.push({
+        title: "VCT con Profundidad de 1 Paquete/VC",
+        message: `Con vc_buf_size = ${vcBufSize} flits solo cabe 1 paquete completo (9 flits) por VC. Para comparativas A/B Wormhole vs. VCT con pipelining back-to-back se recomienda 18 flits (2 paquetes/VC).`,
+        actions: [
+          { label: "Usar 18 flits (2 pkts/VC)", buf: 18 }
+        ]
+      });
+    }
 
     // Blocking Error 1: Torus Deadlock
     if (topology === "torus" && vcs < 2) {
@@ -466,17 +504,27 @@ document.addEventListener("DOMContentLoaded", () => {
       btnRunSim.disabled = false;
     }
 
-    // 6. Update CLI Command Preview
+    // 6. Update Reproducible Configuration Preview
     const dimsStr = dims.join(" ");
-    const tpArg = tp > 1 ? ` --tp ${tp}` : "";
-    const skewArg = skewVal > 0.0 ? ` --skewness ${skewVal.toFixed(1)}` : "";
-    const gpuArg = gpuGen !== "B100" ? ` --gpu_gen ${gpuGen}` : "";
-    const protoArg = cfgCommProtocol ? ` --comm_protocol ${cfgCommProtocol.value}` : "";
-    const pidsArg = cfgDebugPids.checked ? "" : " --no_debug_pids";
-    const dataModeArg = cfgDataMode.value !== "synthesis" ? ` --data_mode ${cfgDataMode.value}` : "";
+    const tpArg = tp > 1 ? ` · tp=${tp}` : "";
+    const skewArg = skewVal > 0.0 ? ` · skewness=${skewVal.toFixed(1)}` : "";
+    const gpuArg = gpuGen !== "B100" ? ` · gpu=${gpuGen}` : "";
+    const protoArg = cfgCommProtocol ? ` · protocol=${cfgCommProtocol.value}` : "";
+    const pidsArg = cfgDebugPids.checked ? "" : " · debug_pids=off";
+    const dataModeArg = cfgDataMode.value !== "synthesis" ? ` · data_mode=${cfgDataMode.value}` : "";
+    const bufPreview = isNaN(vcBufSize) ? 8 : vcBufSize;
 
-    const cmdStr = `python run_sim.py --model ${selectedModel} --net_dims ${dimsStr} --topology ${topology} --vcs ${vcs} --routing ${cfgRouting.value} --batch_size ${batchSize} --input_len ${inputLen} --output_len ${outputLen} --iter ${iter}${tpArg}${skewArg}${gpuArg}${protoArg}${dataModeArg}${pidsArg}`;
+    const cmdStr = `model=${selectedModel} · net_dims="${dimsStr}" · topology=${topology} · vcs=${vcs} · routing=${cfgRouting.value} · switching=${switching} · vc_buf_size=${bufPreview} · bs=${batchSize} · in=${inputLen} · out=${outputLen} · iter=${iter}${tpArg}${skewArg}${gpuArg}${protoArg}${dataModeArg}${pidsArg}`;
     cmdPreviewText.textContent = cmdStr;
+  }
+
+  function formatSwitchingMeta(switching, vcBufSize) {
+    const sw = String(switching || "wormhole").toLowerCase();
+    const buf = vcBufSize != null ? vcBufSize : 8;
+    if (sw === "vct") {
+      return { short: `VCT (${buf}f)`, full: `Virtual Cut-Through · ${buf} flits/VC`, cls: "badge-info" };
+    }
+    return { short: `WH (${buf}f)`, full: `Wormhole · ${buf} flits/VC`, cls: "badge-neutral" };
   }
 
   function formatCommProtocolMeta(proto, modelName = "") {
@@ -498,6 +546,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     guardrailsContainer.classList.remove("hidden");
 
+    const buildActionsHtml = (actions) => {
+      if (!actions || actions.length === 0) return "";
+      const btns = actions
+        .map(a => `<button type="button" class="btn-guardrail-fix" data-fix-buf="${a.buf}">${a.label}</button>`)
+        .join("");
+      return `<span class="guardrail-actions">${btns}</span>`;
+    };
+
     let html = "";
     errors.forEach(err => {
       html += `
@@ -506,6 +562,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="guardrail-content">
             <strong>${err.title}</strong>
             <p>${err.message}</p>
+            ${buildActionsHtml(err.actions)}
           </div>
         </div>
       `;
@@ -518,12 +575,22 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="guardrail-content">
             <strong>${warn.title}</strong>
             <p>${warn.message}</p>
+            ${buildActionsHtml(warn.actions)}
           </div>
         </div>
       `;
     });
 
     guardrailsContainer.innerHTML = html;
+    guardrailsContainer.querySelectorAll(".btn-guardrail-fix").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const targetBuf = parseInt(btn.getAttribute("data-fix-buf"), 10);
+        if (cfgVcBufSize && !isNaN(targetBuf)) {
+          cfgVcBufSize.value = targetBuf;
+          updateDynamicControls();
+        }
+      });
+    });
   }
 
   // =========================================================================
@@ -531,8 +598,20 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   const formInputs = [
     cfgModel, cfgGpu, cfgDataMode, cfgBatchSize, cfgInputLen, cfgOutputLen,
-    cfgIter, cfgTp, cfgTopology, cfgNetDims, cfgRouting, cfgVcs, cfgCommProtocol, cfgDebugPids
+    cfgIter, cfgTp, cfgTopology, cfgNetDims, cfgRouting, cfgSwitching, cfgVcs, cfgVcBufSize, cfgCommProtocol, cfgDebugPids
   ].filter(Boolean);
+
+  if (bufPresetButtons && bufPresetButtons.length > 0) {
+    bufPresetButtons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        const val = parseInt(btn.getAttribute("data-buf"), 10);
+        if (cfgVcBufSize && !isNaN(val)) {
+          cfgVcBufSize.value = val;
+          updateDynamicControls();
+        }
+      });
+    });
+  }
 
   // Smart default protocol suggestions on model change (user can override freely on H100/B100/B200)
   if (cfgModel && cfgCommProtocol) {
@@ -651,7 +730,9 @@ document.addEventListener("DOMContentLoaded", () => {
       topology: cfgTopology.value,
       net_dims: parseNetDims(cfgNetDims.value),
       routing: cfgRouting.value,
+      switching: cfgSwitching ? cfgSwitching.value : "wormhole",
       vcs: parseInt(cfgVcs.value, 10),
+      vc_buf_size: cfgVcBufSize ? parseInt(cfgVcBufSize.value, 10) : 8,
       comm_protocol: cfgCommProtocol ? cfgCommProtocol.value : "two_sided_nccl",
       debug_pids: cfgDebugPids.checked
     };
@@ -1094,8 +1175,9 @@ document.addEventListener("DOMContentLoaded", () => {
     lastSummaryData = s;
     if (tab2ProtocolBadge) {
       const pMeta = formatCommProtocolMeta(s.comm_protocol, s.model);
+      const swMeta = formatSwitchingMeta(s.switching, s.vc_buf_size);
       const gpuLabel = s.gpu_gen ? `${s.gpu_gen} · ` : "";
-      tab2ProtocolBadge.textContent = `${gpuLabel}${pMeta.text}`;
+      tab2ProtocolBadge.textContent = `${gpuLabel}${pMeta.text} · ${swMeta.short}`;
       tab2ProtocolBadge.className = `badge ${pMeta.cls}`;
     }
     if (currentSimUnit === "cycles") {
@@ -1566,7 +1648,7 @@ document.addEventListener("DOMContentLoaded", () => {
         return false;
       }
       if (searchQuery) {
-        const textTarget = `${sim.folder} ${sim.label || ""} ${sim.model} ${sim.topology} bs${sim.batch_size}`.toLowerCase();
+        const textTarget = `${sim.folder} ${sim.label || ""} ${sim.model} ${sim.topology} ${sim.switching || "wormhole"} buf${sim.vc_buf_size || 8} bs${sim.batch_size}`.toLowerCase();
         if (!textTarget.includes(searchQuery)) return false;
       }
       return true;
@@ -1593,6 +1675,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const tpTag = sim.tensor_degree > 1 ? `<span class="param-pill">TP=${sim.tensor_degree}</span>` : "";
       const skewTag = sim.skewness > 0 ? `<span class="param-pill">Skew=${sim.skewness}</span>` : "";
       const vcsTag = `<span class="param-pill">VCs=${sim.vcs}</span>`;
+      const swMeta = formatSwitchingMeta(sim.switching, sim.vc_buf_size);
+      const swTag = `<span class="badge ${swMeta.cls}" title="${swMeta.full}">${swMeta.short}</span>`;
       const bsTag = `<span class="param-pill">BS=${sim.batch_size}</span>`;
       const protoMeta = formatCommProtocolMeta(sim.comm_protocol, sim.model);
       const protoPill = `<span class="badge ${protoMeta.cls}">${protoMeta.text}</span>`;
@@ -1622,6 +1706,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <div class="params-pill-group">
               ${bsTag}
               ${vcsTag}
+              ${swTag}
               ${tpTag}
               ${skewTag}
               ${protoPill}
@@ -1857,11 +1942,13 @@ document.addEventListener("DOMContentLoaded", () => {
       const isStaging = r.is_unsaved;
       const tag = isStaging ? `<span class="badge-staging">TEMPORAL</span> ` : "";
       const protoMeta = formatCommProtocolMeta(r.comm_protocol, r.model);
+      const swMeta = formatSwitchingMeta(r.switching, r.vc_buf_size);
       tableHtml += `
         <tr>
           <td><strong>${tag}${escapeHtml(r.label || r.folder)}</strong></td>
           <td><span class="badge ${r.model === 'deepseekV3' ? 'badge-scatter' : 'badge-calc'}">${escapeHtml(r.model)}</span></td>
           <td><span class="badge ${protoMeta.cls}">${protoMeta.text}</span></td>
+          <td><span class="badge ${swMeta.cls}" title="${swMeta.full}">${swMeta.short}</span></td>
           <td>${escapeHtml(r.topology.toUpperCase())}</td>
           <td>${r.num_gpus}</td>
           <td style="color:var(--accent);font-weight:700;">${r.wall_clock_us.toFixed(2)} µs</td>
@@ -1910,7 +1997,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const rows = comparisonData.rows;
 
       const headers = [
-        "Configuración", "Etiqueta", "Modelo", "GPU", "Protocolo_MoE", "Topología", "Num_GPUs", "VCs", "Batch_Size", "TP", "Skewness",
+        "Configuración", "Etiqueta", "Modelo", "GPU", "Protocolo_MoE", "Switching", "VC_Buf_Size_Flits", "Topología", "Num_GPUs", "VCs", "Batch_Size", "TP", "Skewness",
         "Wall_Clock_us", "Compute_us", "Compute_pct", "Transit_us", "Transit_pct", "Stall_us", "Stall_pct",
         "Scatter_us", "Gather_us", "AllReduce_us", "Lambda_flits_cyc_node", "Avg_Flit_Lat_cycles", "Avg_Pkt_Lat_cycles", "Total_Packets"
       ];
@@ -1923,6 +2010,8 @@ document.addEventListener("DOMContentLoaded", () => {
           `"${r.model}"`,
           `"${r.gpu_gen || 'B100'}"`,
           `"${r.comm_protocol || 'two_sided_nccl'}"`,
+          `"${r.switching || 'wormhole'}"`,
+          r.vc_buf_size != null ? r.vc_buf_size : 8,
           `"${r.topology}"`,
           r.num_gpus,
           r.vcs,
@@ -2036,6 +2125,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const tpVal = cfgTp ? parseInt(cfgTp.value, 10) || 1 : 1;
       const vcsVal = cfgVcs ? parseInt(cfgVcs.value, 10) || 4 : 4;
       const routingVal = cfgRouting ? cfgRouting.value : "dim_order";
+      const switchingVal = cfgSwitching ? cfgSwitching.value : "wormhole";
+      const vcBufVal = cfgVcBufSize ? parseInt(cfgVcBufSize.value, 10) || 8 : 8;
       const gpuVal = cfgGpu ? cfgGpu.value : "B100";
       const protoVal = cfgCommProtocol ? cfgCommProtocol.value : "two_sided_nccl";
 
@@ -2046,7 +2137,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       try {
-        const url = `/api/results/topology?preview=true&topology=${encodeURIComponent(topoVal)}&net_dims=${encodeURIComponent(netDims)}&num_gpus=${gpusVal}&model=${encodeURIComponent(modelVal)}&batch_size=${bsVal}&skewness=${skewVal}&tensor_degree=${tpVal}&vcs=${vcsVal}&routing=${encodeURIComponent(routingVal)}&gpu_gen=${encodeURIComponent(gpuVal)}&comm_protocol=${encodeURIComponent(protoVal)}&op_filter=${encodeURIComponent(opFilter)}&iteration=${encodeURIComponent(iteration)}`;
+        const url = `/api/results/topology?preview=true&topology=${encodeURIComponent(topoVal)}&net_dims=${encodeURIComponent(netDims)}&num_gpus=${gpusVal}&model=${encodeURIComponent(modelVal)}&batch_size=${bsVal}&skewness=${skewVal}&tensor_degree=${tpVal}&vcs=${vcsVal}&routing=${encodeURIComponent(routingVal)}&switching=${encodeURIComponent(switchingVal)}&vc_buf_size=${vcBufVal}&gpu_gen=${encodeURIComponent(gpuVal)}&comm_protocol=${encodeURIComponent(protoVal)}&op_filter=${encodeURIComponent(opFilter)}&iteration=${encodeURIComponent(iteration)}`;
         const res = await fetch(url);
         if (res.ok) {
           const data = await res.json();
@@ -2094,12 +2185,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const totalPkts = d.total_packets || 0;
     const hasData = d.has_packet_data;
     const protoMeta = formatCommProtocolMeta(d.comm_protocol, model);
+    const swMeta = formatSwitchingMeta(d.switching, d.vc_buf_size);
 
     let tagsHtml = `
       <span class="tag">${topo} ${dims}</span>
       <span class="tag">${gpus} GPUs</span>
       <span class="tag">${model}</span>
       <span class="tag">VCs: ${d.vcs || 4}</span>
+      <span class="badge ${swMeta.cls}">${swMeta.short}</span>
       <span class="badge ${protoMeta.cls}">${protoMeta.text}</span>
     `;
 

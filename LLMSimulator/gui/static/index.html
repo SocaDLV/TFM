@@ -208,9 +208,28 @@
             </div>
 
             <div class="form-group">
+              <label for="cfg-switching">Conmutación (Switching)</label>
+              <select id="cfg-switching" class="form-control">
+                <option value="wormhole" selected>Wormhole (Flit-level)</option>
+                <option value="vct">Virtual Cut-Through (Packet-level)</option>
+              </select>
+            </div>
+
+            <div class="form-group">
               <label for="cfg-vcs">Virtual Channels (VCs)</label>
               <input id="cfg-vcs" type="number" class="form-control" value="4" min="1" max="16" />
               <span class="field-hint">Torus exige vcs &ge; 2 (Dateline).</span>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-vc-buf-size">Tamaño Buffer VC (flits)</label>
+              <input id="cfg-vc-buf-size" type="number" class="form-control" value="8" min="2" max="128" />
+              <div class="buf-presets-row" role="group" aria-label="Sugerencias rápidas de vc_buf_size">
+                <button type="button" class="btn-buf-preset active" data-buf="8" title="8 flits (defecto Wormhole)">8</button>
+                <button type="button" class="btn-buf-preset" data-buf="9" title="9 flits (1 paquete completo)">9 · 1p</button>
+                <button type="button" class="btn-buf-preset" data-buf="18" title="18 flits (2 paquetes/VC — recomendado A/B)">18 · 2p</button>
+                <button type="button" class="btn-buf-preset" data-buf="36" title="36 flits (4 paquetes/VC)">36 · 4p</button>
+              </div>
             </div>
 
             <div class="form-group full-width">
@@ -231,14 +250,63 @@
             </div>
           </div>
         </div>
+
+        <div class="card nic-card">
+          <div class="card-header">
+            <div class="card-header-left">
+              <h2>NIC (Interfaz de Red)</h2>
+            </div>
+            <span class="badge badge-construction">🚧 Bajo construcción</span>
+          </div>
+          <div class="card-body nic-card-body">
+            <div class="nic-status-banner">
+              <span class="nic-status-title">🚧 Módulo NIC en desarrollo</span>
+              <p class="nic-status-desc">
+                Actualmente el subsistema de paquetización y control de inyección del NIC utiliza constantes fijas compiladas en el co-simulador. Próximamente estos parámetros serán configurables desde este panel.
+              </p>
+            </div>
+
+            <div class="nic-specs-section">
+              <span class="nic-specs-heading">Parámetros Fijos Actuales</span>
+              <dl class="nic-specs-list">
+                <div class="nic-spec-row">
+                  <dt>MTU (Payload máximo)</dt>
+                  <dd class="mono">256 B</dd>
+                </div>
+                <div class="nic-spec-row">
+                  <dt>Cabecera de paquete (Header)</dt>
+                  <dd class="mono">24 B</dd>
+                </div>
+                <div class="nic-spec-row">
+                  <dt>Anchura de Flit (Enlace)</dt>
+                  <dd class="mono">32 B</dd>
+                </div>
+                <div class="nic-spec-row">
+                  <dt>Paquete completo (MTU + Header)</dt>
+                  <dd class="mono">280 B → 9 flits (288 B)</dd>
+                </div>
+                <div class="nic-spec-row">
+                  <dt>Reloj de Red NoC</dt>
+                  <dd class="mono">1 GHz (1 ciclo = 1 ns)</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="nic-roadmap-note">
+              <span class="field-hint">
+                Próximas opciones: selección de MTU/Header/Flit width, política de colas de inyección y pacing del NIC.
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div id="guardrails-container" class="guardrails-area hidden"></div>
 
       <div class="card bottom-console-card">
         <div class="command-preview-bar">
-          <span class="cmd-label">CLI</span>
-          <code id="cmd-preview-text" class="mono">python run_sim.py --model mixtral --net_dims 8 --topology torus --vcs 4 --routing dim_order --batch_size 32 --input_len 1024 --output_len 2 --iter 2</code>
+          <span class="cmd-label">CONFIG</span>
+          <code id="cmd-preview-text" class="mono">model=mixtral · net_dims=8 · topology=torus · vcs=4 · routing=dim_order · switching=wormhole · vc_buf_size=8 · bs=32 · in=1024 · out=2 · iter=2</code>
           <button id="btn-copy-cmd" class="btn-outline btn-sm" type="button">Copiar</button>
         </div>
 
@@ -620,6 +688,7 @@
                       <th>Simulación / Etiqueta</th>
                       <th>Modelo</th>
                       <th>Protocolo MoE</th>
+                      <th>Conmutación / Buffer</th>
                       <th>Topología</th>
                       <th>GPUs</th>
                       <th>Wall-Clock</th>

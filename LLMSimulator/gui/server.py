@@ -373,6 +373,8 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                     "tensor_degree": int(query.get("tensor_degree", [1])[0]) if query.get("tensor_degree", ["1"])[0].isdigit() else 1,
                     "vcs": int(query.get("vcs", [4])[0]) if query.get("vcs", ["4"])[0].isdigit() else 4,
                     "routing": query.get("routing", ["dim_order"])[0],
+                    "switching": query.get("switching", ["wormhole"])[0],
+                    "vc_buf_size": int(query.get("vc_buf_size", [8])[0]) if query.get("vc_buf_size", ["8"])[0].isdigit() else 8,
                     "gpu_gen": query.get("gpu_gen", ["B100"])[0],
                     "comm_protocol": query.get("comm_protocol", ["two_sided_nccl"])[0]
                 }
@@ -520,13 +522,18 @@ class WorkbenchAPIHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                # Escribir gui_metadata.json dentro de la carpeta
+                # Actualizar/preservar gui_metadata.json dentro de la carpeta
                 meta_file = target_staging / "gui_metadata.json"
-                metadata = {
-                    "folder_name": target_staging.name,
-                    "label": label,
-                    "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                }
+                metadata = {}
+                if meta_file.exists():
+                    try:
+                        with open(meta_file, "r", encoding="utf-8") as mf:
+                            metadata = json.load(mf)
+                    except Exception:
+                        metadata = {}
+                metadata["folder_name"] = target_staging.name
+                metadata["label"] = label
+                metadata["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 with open(meta_file, "w", encoding="utf-8") as f:
                     json.dump(metadata, f, indent=2, ensure_ascii=False)
 

@@ -50,7 +50,7 @@ BufferState::BufferPolicy::BufferPolicy(Configuration const & config, BufferStat
 {
 }
 
-void BufferState::BufferPolicy::TakeBuffer(int vc) {
+void BufferState::BufferPolicy::TakeBuffer(int vc, int packet_size) {
 }
 
 void BufferState::BufferPolicy::SendingFlit(Flit const * const f) {
@@ -122,7 +122,7 @@ int BufferState::PrivateBufferPolicy::LimitFor(int vc) const
 }
 
 BufferState::SharedBufferPolicy::SharedBufferPolicy(Configuration const & config, BufferState * parent, const string & name)
-  : BufferPolicy(config, parent, name), _shared_buf_occupancy(0)
+  : BufferPolicy(config, parent, name), _vct(config.GetStr("switching") == "vct"), _shared_buf_occupancy(0)
 {
   int const vcs = config.GetInt( "num_vcs" );
   int num_private_bufs = config.GetInt("private_bufs");
@@ -189,6 +189,23 @@ BufferState::SharedBufferPolicy::SharedBufferPolicy(Configuration const & config
   assert(_shared_buf_size >= 0);
 
   _reserved_slots.resize(vcs, 0);
+}
+
+void BufferState::SharedBufferPolicy::TakeBuffer(int vc, int packet_size)
+{
+  if(_vct && packet_size > 0) {
+    int const i = _private_buf_vc_map[vc];
+    while(_reserved_slots[vc] < packet_size) {
+      ++_private_buf_occupancy[i];
+      if(_private_buf_occupancy[i] > _private_buf_size[i]) {
+        ++_shared_buf_occupancy;
+        if(_shared_buf_occupancy > _shared_buf_size) {
+          Error("Shared buffer overflow during VCT packet reservation.");
+        }
+      }
+      ++_reserved_slots[vc];
+    }
+  }
 }
 
 void BufferState::SharedBufferPolicy::ProcessFreeSlot(int vc)
@@ -271,8 +288,9 @@ BufferState::LimitedSharedBufferPolicy::LimitedSharedBufferPolicy(Configuration 
   }
 }
 
-void BufferState::LimitedSharedBufferPolicy::TakeBuffer(int vc)
+void BufferState::LimitedSharedBufferPolicy::TakeBuffer(int vc, int packet_size)
 {
+  SharedBufferPolicy::TakeBuffer(vc, packet_size);
   ++_active_vcs;
   if(_active_vcs > _vcs) {
     Error("Number of active VCs is too large.");
@@ -313,9 +331,9 @@ BufferState::DynamicLimitedSharedBufferPolicy::DynamicLimitedSharedBufferPolicy(
   _max_held_slots = _buf_size;
 }
 
-void BufferState::DynamicLimitedSharedBufferPolicy::TakeBuffer(int vc)
+void BufferState::DynamicLimitedSharedBufferPolicy::TakeBuffer(int vc, int packet_size)
 {
-  LimitedSharedBufferPolicy::TakeBuffer(vc);
+  LimitedSharedBufferPolicy::TakeBuffer(vc, packet_size);
   assert(_active_vcs > 0);
   _max_held_slots = _buf_size / _active_vcs;
   assert(_max_held_slots > 0);
@@ -336,9 +354,9 @@ BufferState::ShiftingDynamicLimitedSharedBufferPolicy::ShiftingDynamicLimitedSha
 
 }
 
-void BufferState::ShiftingDynamicLimitedSharedBufferPolicy::TakeBuffer(int vc)
+void BufferState::ShiftingDynamicLimitedSharedBufferPolicy::TakeBuffer(int vc, int packet_size)
 {
-  LimitedSharedBufferPolicy::TakeBuffer(vc);
+  LimitedSharedBufferPolicy::TakeBuffer(vc, packet_size);
   assert(_active_vcs);
   int i = _active_vcs - 1;
   _max_held_slots = _buf_size;
@@ -649,7 +667,7 @@ void BufferState::SendingFlit( Flit const * const f )
   _last_pid[vc] = f->pid;
 }
 
-void BufferState::TakeBuffer( int vc, int tag )
+void BufferState::TakeBuffer( int vc, int tag, int packet_size )
 {
   assert( ( vc >= 0 ) && ( vc < _vcs ) );
 
@@ -660,7 +678,7 @@ void BufferState::TakeBuffer( int vc, int tag )
   }
   _in_use_by[vc] = tag;
   _tail_sent[vc] = false;
-  _buffer_policy->TakeBuffer(vc);
+  _buffer_policy->TakeBuffer(vc, packet_size);
 }
 
 void BufferState::Display( ostream & os ) const

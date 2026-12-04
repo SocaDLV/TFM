@@ -57,6 +57,15 @@ IQRouter::IQRouter( Configuration const & config, Module *parent,
   _vc_prioritize_empty = (config.GetInt("vc_prioritize_empty") > 0);
   _vc_shuffle_requests = (config.GetInt("vc_shuffle_requests") > 0);
 
+  string const switching = config.GetStr("switching");
+  if(switching == "wormhole") {
+    _vct = false;
+  } else if(switching == "vct") {
+    _vct = true;
+  } else {
+    Error("Unknown switching mode: " + switching);
+  }
+
   _speculative = (config.GetInt("speculative") > 0);
   _spec_check_elig = (config.GetInt("spec_check_elig") > 0);
   _spec_check_cred = (config.GetInt("spec_check_cred") > 0);
@@ -660,12 +669,20 @@ void IQRouter::_VCAllocEvaluate( )
 	  }
 	} else {
 	  elig = true;
-	  if(_vc_busy_when_full && dest_buf->IsFullFor(out_vc)) {
+	  if(_vct && (f->packet_size > dest_buf->LimitFor(out_vc))) {
+	    ostringstream err;
+	    err << "VCT mode requires vc_buf_size >= packet_size (output " << out_port
+		<< ", VC " << out_vc << " limit=" << dest_buf->LimitFor(out_vc)
+		<< ", packet_size=" << f->packet_size << ").";
+	    Error(err.str());
+	  }
+	  bool const vct_no_space = _vct && (dest_buf->AvailableFor(out_vc) < f->packet_size);
+	  if((_vc_busy_when_full && dest_buf->IsFullFor(out_vc)) || vct_no_space) {
 	    if(f->watch)
 	      *gWatchOut << GetSimTime() << " | " << FullName() << " | "
 			 << "  VC " << out_vc 
 			 << " at output " << out_port 
-			 << " is full." << endl;
+			 << (vct_no_space ? " lacks packet-level VCT credits." : " is full.") << endl;
 	    reserved |= !dest_buf->IsFull();
 	  } else {
 	    cred = true;
@@ -688,7 +705,7 @@ void IQRouter::_VCAllocEvaluate( )
     }
     if(!elig) {
       iter->second.second = STALL_BUFFER_BUSY;
-    } else if(_vc_busy_when_full && !cred) {
+    } else if((_vc_busy_when_full || _vct) && !cred) {
       iter->second.second = reserved ? STALL_BUFFER_RESERVED : STALL_BUFFER_FULL;
     }
   }
@@ -822,7 +839,8 @@ void IQRouter::_VCAllocEvaluate( )
 		     << " is no longer available." << endl;
 	}
 	iter->second.second = STALL_BUFFER_BUSY;
-      } else if(_vc_busy_when_full && dest_buf->IsFullFor(match_vc)) {
+      } else if((_vc_busy_when_full && dest_buf->IsFullFor(match_vc)) ||
+		(_vct && (dest_buf->AvailableFor(match_vc) < f->packet_size))) {
 	if(f->watch) {
 	  *gWatchOut << GetSimTime() << " | " << FullName() << " | "
 		     << "  Discarding previously generated grant for VC " << vc
@@ -875,7 +893,7 @@ void IQRouter::_VCAllocUpdate( )
 		 << ")." << endl;
     }
     
-    int const output_and_vc = item.second.second;
+    int output_and_vc = item.second.second;
     
     if(output_and_vc >= 0) {
       
@@ -884,24 +902,31 @@ void IQRouter::_VCAllocUpdate( )
       int const match_vc = output_and_vc % _vcs;
       assert((match_vc >= 0) && (match_vc < _vcs));
       
-      if(f->watch) {
-	*gWatchOut << GetSimTime() << " | " << FullName() << " | "
-		   << "  Acquiring assigned VC " << match_vc
-		   << " at output " << match_output
-		   << "." << endl;
-      }
-      
       BufferState * const dest_buf = _next_buf[match_output];
       assert(dest_buf->IsAvailableFor(match_vc));
-      
-      dest_buf->TakeBuffer(match_vc, input*_vcs + vc);
+
+      if(_vct && (dest_buf->AvailableFor(match_vc) < f->packet_size)) {
+	// Under shared buffer policies, an earlier grant in the same cycle may have
+	// consumed shared slots needed for this packet. Retry VC allocation next cycle.
+	output_and_vc = dest_buf->IsFull() ? STALL_BUFFER_FULL : STALL_BUFFER_RESERVED;
+      } else {
+	if(f->watch) {
+	  *gWatchOut << GetSimTime() << " | " << FullName() << " | "
+		     << "  Acquiring assigned VC " << match_vc
+		     << " at output " << match_output
+		     << "." << endl;
+	}
 	
-      cur_buf->SetOutput(vc, match_output, match_vc);
-      cur_buf->SetState(vc, VC::active);
-      if(!_speculative) {
-	_sw_alloc_vcs.push_back(make_pair(-1, make_pair(item.second.first, -1)));
+	dest_buf->TakeBuffer(match_vc, input*_vcs + vc, f->packet_size);
+	  
+	cur_buf->SetOutput(vc, match_output, match_vc);
+	cur_buf->SetState(vc, VC::active);
+	if(!_speculative) {
+	  _sw_alloc_vcs.push_back(make_pair(-1, make_pair(item.second.first, -1)));
+	}
       }
-    } else {
+    }
+    if(output_and_vc < 0) {
       if(f->watch) {
 	*gWatchOut << GetSimTime() << " | " << FullName() << " | "
 		   << "  No output VC allocated." << endl;
@@ -909,11 +934,17 @@ void IQRouter::_VCAllocUpdate( )
 
 #ifdef TRACK_STALLS
       assert((output_and_vc == STALL_BUFFER_BUSY) ||
-	     (output_and_vc == STALL_BUFFER_CONFLICT));
+	     (output_and_vc == STALL_BUFFER_CONFLICT) ||
+	     (output_and_vc == STALL_BUFFER_FULL) ||
+	     (output_and_vc == STALL_BUFFER_RESERVED));
       if(output_and_vc == STALL_BUFFER_BUSY) {
 	++_buffer_busy_stalls[f->cl];
       } else if(output_and_vc == STALL_BUFFER_CONFLICT) {
 	++_buffer_conflict_stalls[f->cl];
+      } else if(output_and_vc == STALL_BUFFER_FULL) {
+	++_buffer_full_stalls[f->cl];
+      } else if(output_and_vc == STALL_BUFFER_RESERVED) {
+	++_buffer_reserved_stalls[f->cl];
       }
 #endif
 
@@ -1441,7 +1472,10 @@ void IQRouter::_SWAllocEvaluate( )
 	  
 	  if(dest_buf->IsAvailableFor(dest_vc) && ( _output_buffer_size==-1 || _output_buffer[dest_output].size()<(size_t)(_output_buffer_size))) {
 	    elig = true;
-	    if(!_spec_check_cred || !dest_buf->IsFullFor(dest_vc)) {
+	    bool const has_cred = _vct
+	      ? (dest_buf->AvailableFor(dest_vc) >= f->packet_size)
+	      : !dest_buf->IsFullFor(dest_vc);
+	    if(!_spec_check_cred || has_cred) {
 	      cred = true;
 	      break;
 	    }
@@ -1724,7 +1758,8 @@ void IQRouter::_SWAllocEvaluate( )
 			 << " due to port mismatch between VC and switch allocator." << endl;
 	    }
 	    iter->second.second = STALL_BUFFER_CONFLICT; // count this case as if we had failed allocation
-	  } else if(dest_buf->IsFullFor((output_and_vc % _vcs))) {
+	  } else if(_vct ? (dest_buf->AvailableFor((output_and_vc % _vcs)) < f->packet_size)
+			 : dest_buf->IsFullFor((output_and_vc % _vcs))) {
 	    if(f->watch) {
 	      *gWatchOut << GetSimTime() << " | " << FullName() << " | "
 			 << "Discarding grant from input " << input
@@ -1773,7 +1808,17 @@ void IQRouter::_SWAllocEvaluate( )
 		assert((out_vc >= 0) && (out_vc < _vcs));
 		if(dest_buf->IsAvailableFor(out_vc)) {
 		  busy = false;
-		  if(!dest_buf->IsFullFor(out_vc)) {
+		  if(_vct && (f->packet_size > dest_buf->LimitFor(out_vc))) {
+		    ostringstream err;
+		    err << "VCT mode requires vc_buf_size >= packet_size (output " << output
+			<< ", VC " << out_vc << " limit=" << dest_buf->LimitFor(out_vc)
+			<< ", packet_size=" << f->packet_size << ").";
+		    Error(err.str());
+		  }
+		  bool const has_space = _vct
+		    ? (dest_buf->AvailableFor(out_vc) >= f->packet_size)
+		    : !dest_buf->IsFullFor(out_vc);
+		  if(has_space) {
 		    full = false;
 		    break;
 		  } else if(!dest_buf->IsFull()) {
@@ -1932,8 +1977,11 @@ void IQRouter::_SWAllocUpdate( )
 	      // FIXME: This check should probably be performed in Evaluate(), 
 	      // not Update(), as the latter can cause the outcome to depend on 
 	      // the order of evaluation!
+	      bool const has_space = _vct
+		? (dest_buf->AvailableFor(out_vc) >= f->packet_size)
+		: !dest_buf->IsFullFor(out_vc);
 	      if(dest_buf->IsAvailableFor(out_vc) && 
-		 !dest_buf->IsFullFor(out_vc) &&
+		 has_space &&
 		 ((match_vc < 0) || 
 		  RoundRobinArbiter::Supersedes(out_vc, vc_prio, 
 						match_vc, match_prio, 
@@ -1955,7 +2003,7 @@ void IQRouter::_SWAllocUpdate( )
 
 	cur_buf->SetState(vc, VC::active);
 	cur_buf->SetOutput(vc, output, match_vc);
-	dest_buf->TakeBuffer(match_vc, input*_vcs + vc);
+	dest_buf->TakeBuffer(match_vc, input*_vcs + vc, f->packet_size);
 
 	_vc_rr_offset[output*_classes+cl] = (match_vc + 1) % _vcs;
 
